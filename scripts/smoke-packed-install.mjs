@@ -84,7 +84,7 @@ try {
   seed('.claude.json', JSON.stringify({ customSentinel: 'keep', mcpServers: { unrelated: { command: 'user-server' }, 'cross-agent-teams': { type: 'http', url: 'http://127.0.0.1:1/mcp', headers: { 'X-Custom': 'keep' } } } }));
   seed('.codex/hooks.json', JSON.stringify({ customSentinel: 'keep', hooks: { SessionStart: [{ hooks: [{ type: 'command', command: 'echo codex-user-hook' }] }] } }));
   seed('.codex/config.toml', `# user comment\nmodel = "user-model"\n\n[mcp_servers.cross-agent-teams]\nurl = "http://127.0.0.1:${daemonPort}/mcp"\nhttp_headers = { "X-Custom" = "keep" }\n`);
-  seed('.config/opencode/opencode.jsonc', '// user comment\n{"customSentinel":"keep","plugins":["user-plugin"]}\n');
+  seed('.config/opencode/opencode.jsonc', '// user comment\n{"customSentinel":"keep","plugins":["user-plugin","./plugins/xats-register.ts"],"mcp":{"servers":{"xats":{"type":"remote","url":"http://127.0.0.1:' + daemonPort + '/mcp","enabled":true}}}}\n');
   seed('.config/mimocode/mimocode.json', JSON.stringify({ customSentinel: 'keep', plugin: ['user-plugin'] }));
   seed('.config/mimocode/verify-plugin.mjs', 'import assert from "node:assert/strict"; import { tool } from "@opencode-ai/plugin"; assert.equal(typeof tool, "function");\n');
   seed('.pi/agent/extensions/user-extension.ts', '// user-owned extension\n');
@@ -132,7 +132,9 @@ try {
   const openCode = json('.config/opencode/opencode.jsonc');
   assert.equal(openCode.customSentinel, 'keep');
   assert.ok(openCode.plugins.includes('user-plugin'));
-  assert.ok(openCode.plugins.includes('./plugins/xats-register.ts'), 'forced v2 must actually install into the native plugins key');
+  assert.ok(!openCode.plugins.includes('./plugins/xats-register.ts'), 'v2 auto-discovers the plugin; listing it would load a second instance');
+  assert.equal(openCode.mcp.servers.xats.disabled, true, 'the duplicate xats MCP server is disabled');
+  assert.equal(openCode.mcp.servers.xats.enabled, undefined, 'the V1 enabled field is removed');
   assert.match(fs.readFileSync(path.join(home, '.config/opencode/plugins/xats-register.ts'), 'utf8'), /@opencode\/plugin/, 'forced v2 must copy the native adapter, not the legacy API');
   assert.ok(json('.config/mimocode/mimocode.json').plugin.includes('user-plugin'));
   assert.equal(json('.gemini/config/plugins/xats/mcp_config.json').mcpServers.bus.env.XATS_PORT, fs.readFileSync(path.join(home, '.xats/port'), 'utf8').trim());
