@@ -13,22 +13,27 @@ test('detects OpenCode v2 version output', () => {
   assert.equal(isOpenCodeV2Version(''), false);
 });
 
-test('moves xats entries into the native OpenCode v2 plugins key', (t) => {
+test('removes the auto-discovered xats entry so OpenCode v2 loads it exactly once', (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'xats-opencode-config-'));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const file = path.join(root, 'opencode.json');
   fs.writeFileSync(file, JSON.stringify({
     plugin: ['./plugins/xats-register.ts', './plugins/notify-unified.ts', 'legacy-plugin'],
-    plugins: ['native-plugin'],
+    plugins: ['native-plugin', './plugins/xats-register.ts'],
+    mcp: { servers: {
+      xats: { type: 'remote', url: 'http://127.0.0.1:9100/mcp', enabled: true },
+      browse: { type: 'local', command: ['browse', 'mcp'] },
+    } },
   }));
 
   ensurePluginConfig('opencode', root, true);
 
   const config = JSON.parse(fs.readFileSync(file, 'utf8'));
   assert.deepEqual(config.plugin, ['legacy-plugin']);
-  assert.deepEqual(config.plugins, [
-    'native-plugin', './plugins/xats-register.ts',
-  ]);
+  assert.deepEqual(config.plugins, ['native-plugin']);
+  assert.equal(config.mcp.servers.xats.disabled, true, 'the duplicate MCP workaround is disabled');
+  assert.equal(config.mcp.servers.xats.enabled, undefined, 'the contradictory V1 enabled field is removed');
+  assert.equal(config.mcp.servers.browse.disabled, undefined, 'unrelated MCP servers are untouched');
 });
 
 test('opts OpenCode v2 xats tools into Code Mode', () => {
@@ -49,7 +54,7 @@ test('preserves the legacy plugin key for OpenCode v1 and Mimocode', (t) => {
   assert.deepEqual(config.plugin, ['./plugins/xats-register.ts']);
 });
 
-test('forced v2 actually installs the native adapter and config key without a host binary', t => {
+test('forced v2 actually installs the native adapter without a duplicate config entry', t => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'xats-forced-v2-'));
   t.after(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }));
   // Guard against a regression accidentally invoking npm for the legacy path.
@@ -60,7 +65,7 @@ test('forced v2 actually installs the native adapter and config key without a ho
   process.env.XATS_OPENCODE_V2 = '1';
   installOpencode({ opencodePlugins: path.join(root, 'plugins') });
   assert.match(fs.readFileSync(path.join(root, 'plugins/xats-register.ts'), 'utf8'), /@opencode\/plugin/);
-  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(root, 'opencode.json'), 'utf8')).plugins, ['user-plugin', './plugins/xats-register.ts']);
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(root, 'opencode.json'), 'utf8')).plugins, ['user-plugin']);
 });
 
 // Reported by a user: `ssh host 'npx xats-setup'` runs in a non-login shell whose
@@ -111,6 +116,44 @@ test('detects OpenCode v2 when PATH cannot see the binary', async (t) => {
   const result = resolveOpenCodeVersion();
   assert.equal(result.source, 'probe');
   assert.match(result.version, /2\.3\.0/);
+});
+
+test('detects OpenCode Desktop v2 when its CLI is not on PATH', async (t) => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'xats-opencode-desktop-'));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const root = process.platform === 'darwin'
+    ? path.join(home, 'Library', 'Application Support', 'ai.opencode.desktop', 'cli', '2.4.3-arm64')
+    : process.platform === 'win32'
+      ? path.join(home, 'AppData', 'Roaming', 'ai.opencode.desktop', 'cli', '2.4.3-arm64')
+      : path.join(home, '.local', 'share', 'ai.opencode.desktop', 'cli', '2.4.3-arm64');
+  fs.mkdirSync(root, { recursive: true });
+  const name = process.platform === 'win32' ? 'opencode-cli.cmd' : 'opencode-cli';
+  const exe = path.join(root, name);
+  fs.writeFileSync(exe, process.platform === 'win32'
+    ? '@echo off\r\necho opencode v2.4.3\r\n'
+    : '#!/bin/sh\necho "opencode v2.4.3"\n');
+  if (process.platform !== 'win32') fs.chmodSync(exe, 0o755);
+
+  const { resolveOpenCodeVersion } = await import('../lib/harness.mjs');
+  const saved = { HOME: process.env.HOME, USERPROFILE: process.env.USERPROFILE, PATH: process.env.PATH,
+    APPDATA: process.env.APPDATA, LOCALAPPDATA: process.env.LOCALAPPDATA, F: process.env.XATS_OPENCODE_V2 };
+  t.after(() => {
+    for (const [key, value] of Object.entries(saved)) {
+      const envKey = key === 'F' ? 'XATS_OPENCODE_V2' : key;
+      if (value === undefined) delete process.env[envKey]; else process.env[envKey] = value;
+    }
+  });
+  process.env.HOME = home;
+  process.env.USERPROFILE = home;
+  process.env.APPDATA = path.join(home, 'AppData', 'Roaming');
+  process.env.LOCALAPPDATA = path.join(home, 'AppData', 'Local');
+  process.env.PATH = '/nonexistent-bin';
+  delete process.env.XATS_OPENCODE_V2;
+
+  const result = resolveOpenCodeVersion();
+  assert.equal(result.source, 'probe');
+  assert.match(result.version, /2\.4\.3/);
+  assert.match(result.executable, /opencode-cli/);
 });
 
 test('XATS_OPENCODE_V2 settles detection without a probe', async (t) => {

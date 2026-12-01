@@ -190,7 +190,7 @@ test('harness rejects invalid sections and both variants before plugin writes', 
 test('JSONC rewrite has a private exact raw backup and preserves unrelated harness config', t => {
   const { home } = fixture(t);
   const file = path.join(home, 'opencode.jsonc');
-  const raw = '// Keep this comment\r\n{ "theme": "custom,}", "plugin": ["other",], "mcp": { "other": { "url": "http://other" } }, }\r\n';
+  const raw = '// Keep this comment\r\n{ "theme": "custom,}", "plugin": ["other", "./plugins/xats-register.ts",], "mcp": { "xats": { "type": "remote", "url": "http://127.0.0.1:9100/mcp" }, "other": { "url": "http://other" } }, }\r\n';
   fs.writeFileSync(file, raw);
   ensurePluginConfig('opencode', home, true);
   const [backup] = backups(file);
@@ -198,6 +198,7 @@ test('JSONC rewrite has a private exact raw backup and preserves unrelated harne
   const config = readConfigJson(file);
   assert.equal(config.theme, 'custom,}');
   assert.deepEqual(config.plugin, ['other']);
+  assert.equal(config.mcp.xats.disabled, true);
   assert.deepEqual(config.mcp.other, { url: 'http://other' });
   const before = snapshot(home);
   ensurePluginConfig('opencode', home, true);
