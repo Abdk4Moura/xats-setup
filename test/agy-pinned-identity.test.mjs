@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { pinIdentity, pinnedCall } from '../mcp-stdio/src/identity.mjs'
+import { autoRegistration, pinIdentity, pinnedCall } from '../mcp-stdio/src/identity.mjs'
 import { agyIdentityName } from '../lib/agy.mjs'
 
 test('a stdio host pins registration to its configured durable identity', () => {
@@ -49,4 +49,17 @@ test('registration uses the configured team, not the model-derived one', () => {
   assert.equal(pinned.team, 'default')
   assert.equal(pinnedCall('register_agent', { team: 'root' }, 'agy-box-root', {}).team, 'root',
     'no configured team leaves the host value alone')
+})
+
+test('a pinned bridge registers itself before the first identity-bound tool call', () => {
+  const meta = { 'antigravity.google/root_conversation_id': 'conv-a' }
+  const first = autoRegistration('get_inbox', 'agy-box-root', meta, 'default', undefined)
+  assert.equal(first.name, pinnedCall('register_agent', {}, 'agy-box-root', meta, 'default').name)
+  assert.equal(first.team, 'default')
+  assert.equal(autoRegistration('get_inbox', 'agy-box-root', meta, 'default', first.name), undefined, 'once per identity')
+  const other = autoRegistration('send_message', 'agy-box-root', { 'antigravity.google/root_conversation_id': 'conv-b' }, 'default', first.name)
+  assert.notEqual(other.name, first.name, 'switching conversations registers that conversation identity')
+  assert.equal(autoRegistration('register_agent', 'agy-box-root', meta, 'default', undefined), undefined)
+  assert.equal(autoRegistration('reconnect', 'agy-box-root', meta, 'default', undefined), undefined)
+  assert.equal(autoRegistration('get_inbox', '', meta, 'default', undefined), undefined, 'unpinned bridges are unchanged')
 })

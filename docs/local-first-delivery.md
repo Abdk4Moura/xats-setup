@@ -73,8 +73,10 @@ and the existing polling submitter for the same message concurrently.
    not the default local route and never a way around a host's refusal.
 
 Existing Codex/OpenCode API adapters remain available, subject to their actual
-capabilities. Pi uses its own extension/event loop. Antigravity currently has MCP
-and a skill only; no push capability should be advertised until verified.
+capabilities. Pi uses its own extension/event loop. Antigravity delivers through its
+documented hooks (a notice before the next model call, verified with agy 1.5.30)
+and, when idle, through an in-session watcher that holds the lease and calls
+agy's own `agentapi send-message`; see [hosts](hosts.md).
 
 A scoped local subscription should push arrival hints to connected adapters.
 Replay comes from the mailbox cursor, not a second queue with independent truth.

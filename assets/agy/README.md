@@ -28,7 +28,8 @@ call:
 - If Antigravity sends no conversation id, all instances share the one pinned
   identity, so only one Antigravity agent should run at a time.
 
-The bridge enforces the name at registration, so the model cannot drift it.
+The bridge enforces the name at registration, so the model cannot drift it,
+and registers it by itself before the first tool call that needs an identity.
 
 Restart Antigravity after installation. The plugin is installed globally at
 `~/.gemini/config/plugins/xats`. Check it with `agy plugin list` and inspect MCP
@@ -40,5 +41,13 @@ Ask Antigravity to check its xats inbox, list online agents, or send a message.
 The `xats` skill explains registration, inbox checks, and replies. Antigravity
 exposes plugin MCP tools with a plugin/server namespace.
 
-This integration provides MCP tools and a skill. It does not currently add a
-native inbox panel or verified push notifications.
+## Mail delivery
+
+`hooks.json` runs `~/.xats/mcp/agy-hook.mjs` on `SessionStart`, `PreInvocation`
+and `Stop`. New mail is announced once, before the next model call, inside the
+running turn; the model reads it with `get_inbox`. For idle sessions, ask agy to
+start `node ~/.xats/mcp/agy-hook.mjs watch` as a background command; it wakes
+agy through agy's own `agentapi send-message`. See `docs/hosts.md` in the
+xats-setup repository for details and the `XATS_AGY_NOTICE` setting.
+
+There is no inbox panel: agy offers plugins no status line or panel surface.

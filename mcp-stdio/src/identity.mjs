@@ -56,3 +56,19 @@ export function pinnedCall(tool, args, name, meta, team) {
   // this host: multiple instances would then share it, so say so in the docs.
   return pinIdentity(suffix ? `${name}-${suffix}` : name, args ?? {}, team)
 }
+
+// Tools that work without a bound identity, or that bind one themselves.
+const UNBOUND_TOOLS = new Set(['register_agent', 'reconnect', 'echo', 'detect_tmux_pane'])
+
+/**
+ * The registration this MCP session still needs before `tool` can run, or
+ * undefined. A host-pinned identity is fully determined by the configured name
+ * and the conversation, so the bridge registers it itself instead of failing
+ * the model's first get_inbox with unknown_agent (a fresh session, a daemon
+ * restart, or a switch to another conversation in the same process).
+ */
+export function autoRegistration(tool, name, meta, team, boundName) {
+  if (UNBOUND_TOOLS.has(tool) || typeof name !== 'string' || !name.trim()) return undefined
+  const args = pinnedCall('register_agent', {}, name, meta, team)
+  return args.name === boundName ? undefined : args
+}
