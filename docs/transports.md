@@ -11,7 +11,9 @@ moment that happens, so there is no fixed delivery delay.
 | Lease long-poll | Claude Code, Pi | One request per 20 s idle window, returns immediately on a commit |
 | Prompt-time injection | Codex, OpenCode without a server | Mail is added as context on the next prompt |
 | Timer scan | fallback only | Every 3 s, used when the daemon answers 404/501 for the lease |
-| Tmux poke | Antigravity | The daemon types a short notice into a bound pane |
+| Loop hook | Antigravity | A PreInvocation hook injects a notice before the next model call, inside the running turn |
+| Lease long-poll + host API | Antigravity, idle | An in-session watcher holds the lease and wakes idle agy with `agentapi send-message` |
+| Tmux poke | Antigravity without the watcher, idle only | The daemon types a short notice into a bound pane |
 
 ## Invariants
 
@@ -30,8 +32,12 @@ moment that happens, so there is no fixed delivery delay.
 - Claude Code's `$.http.fetch` resolves only after the body is read, so the mod
   cannot hold a streaming response. It uses the lease long-poll, which wakes on
   the same commit.
-- Antigravity exposes no turn API to a plugin, so a wake is a tmux keystroke into
-  a bound pane, guarded by a quiet check and a single-line draft save/restore.
+- Antigravity runs plugin hooks before every model call, so mail reaches a
+  running turn at its next model call. Idle agy runs no hooks; its own
+  `agentapi send-message` can start a turn, but agy gives that API's address
+  and token only to commands it runs, so the watcher is started from inside the
+  session. Without it, the idle wake is the tmux keystroke into a bound pane,
+  guarded by a quiet check and a single-line draft save/restore.
 - Codex and OpenCode without a server read mail at prompt time rather than
   accepting an injected turn.
 

@@ -24,7 +24,7 @@ import {
   ListToolsRequestSchema,
   ReadResourceRequestSchema,
 } from '@modelcontextprotocol/sdk/types.js'
-import { pinnedCall } from './identity.mjs'
+import { autoRegistration, pinnedCall } from './identity.mjs'
 import { tmuxBinding } from './pane.mjs'
 
 const VERSION = '0.1.0'
@@ -79,17 +79,32 @@ async function main() {
 
   if (capabilities.tools) {
     server.setRequestHandler(ListToolsRequestSchema, async () => client.listTools())
-    server.setRequestHandler(CallToolRequestSchema, async (request) => {
-      const result = await client.callTool({ name: request.params.name,
-        arguments: pinnedCall(request.params.name, request.params.arguments, PINNED_NAME,
-          request.params._meta, PINNED_TEAM) })
+    // The pinned name this daemon session is registered as, if any.
+    let boundName
+    const bindPane = async () => {
       // A stdio host has no hook to bind its pane, so do it here: without a
       // pane the daemon cannot wake this session and every send shows poked:false.
-      if (request.params.name === 'register_agent') {
-        const binding = tmuxBinding()
-        if (binding) {
-          await client.callTool({ name: 'bind_runtime_identity', arguments: binding }).catch(() => {})
+      const binding = tmuxBinding()
+      if (binding) {
+        await client.callTool({ name: 'bind_runtime_identity', arguments: binding }).catch(() => {})
+      }
+    }
+    server.setRequestHandler(CallToolRequestSchema, async (request) => {
+      const tool = request.params.name
+      const meta = request.params._meta
+      const pending = autoRegistration(tool, PINNED_NAME, meta, PINNED_TEAM, boundName)
+      if (pending) {
+        const registered = await client.callTool({ name: 'register_agent', arguments: pending }).catch(() => undefined)
+        if (registered && !registered.isError) {
+          boundName = pending.name
+          await bindPane()
         }
+      }
+      const args = pinnedCall(tool, request.params.arguments, PINNED_NAME, meta, PINNED_TEAM)
+      const result = await client.callTool({ name: tool, arguments: args })
+      if (tool === 'register_agent') {
+        if (!result.isError) boundName = args.name
+        await bindPane()
       }
       return result
     })

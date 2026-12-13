@@ -12,7 +12,7 @@ content rather than as your words.
 | Pi and OMP | themed card (`✉ xats inbox`, sender rows, `ctrl+o` expands) | custom message (`customType: xats-inbox`), not a user message |
 | OpenCode v2 | `✦ n` in the prompt footer and a `/xats` panel | `session.synthetic` with a `xats inbox` label |
 | Codex | no badge: Codex exposes no render API, and `tui.status_line` only accepts built-in ids | `additionalContext` on `UserPromptSubmit`, plus `systemMessage` for needs-reply |
-| Antigravity CLI, App, and IDE | Native plugin skill and namespaced MCP tools | MCP tools through the plugin's stdio bridge |
+| Antigravity CLI | a `> xats: new mail ...` prompt line with `XATS_AGY_NOTICE=user`; nothing visible with the default system message; `1 task(s)` while the idle watcher runs | hook-injected step before the next model call; idle: agy's own `agentapi send-message` from the watcher, or a tmux poke |
 | OpenCode v1 and Mimocode | plain transcript notice | `promptAsync`, since v1 has no synthetic message type |
 
 ## Notes per host
@@ -34,10 +34,40 @@ v1. Detection looks on `PATH` and in the usual install directories, and
 `XATS_OPENCODE_V2=1` or `0` settles it explicitly.
 
 **Antigravity.** The installer places the native plugin at
-`~/.gemini/config/plugins/xats`, with the xats skill and stdio MCP server config.
-It uses the selected local daemon port. Restart Antigravity after setup. The
-integration currently provides MCP tools and a skill, not a native inbox panel or
-verified live push notifications.
+`~/.gemini/config/plugins/xats`, with the xats skill, the stdio MCP server
+config, and `hooks.json`. Restart Antigravity after setup. Nothing is typed into
+the terminal while agy works:
+
+- *During a turn.* A `PreInvocation` hook runs before every model call. When new
+  mail is waiting it injects one short notice (sender, subject, "call
+  get_inbox"; never the body), so the model sees mail at its next call inside
+  the running turn, the way Claude Code does. Several mails become one notice
+  with the count and senders. A `Stop` hook keeps the loop going once for mail
+  that arrived during the last model call.
+- *Exactly once.* Every announcement goes through one cursor per identity in
+  `~/.xats/agy/`, under an exclusive lock and written atomically, so restarts,
+  resumed conversations and concurrent sessions never repeat a notice. Mail the
+  model already read with `get_inbox` is never announced.
+- *Fail open.* The hook makes only loopback requests with a 250 ms timeout and
+  exits by 1.5 s whatever happens; a daemon that is down, slow or malformed means
+  no output. On a small VPS one call takes about 300 ms, most of it Node startup.
+- *Notice form.* `XATS_AGY_NOTICE` in the plugin's `mcp_config.json` bus env
+  picks `system` (default, a `systemMessage` step) or `user` (a `userMessage`
+  step). agy labels a hook system message "not actually sent by the user", and
+  in testing the model declined to act on it mid-task; with `user` it read the
+  inbox and replied inside the running turn.
+- *Idle.* agy runs no hooks while it waits at the prompt. To wake it natively,
+  start the watcher once per session from inside agy, as a background command:
+  `node ~/.xats/mcp/agy-hook.mjs watch` (ask agy to run it in the background).
+  It holds the daemon's delivery lease, so the daemon stops terminal pokes, and
+  wakes idle agy with agy's own `agentapi send-message`. It must run inside agy
+  because agy gives that API's address and token only to commands it runs.
+  Without the watcher, an idle session in tmux is woken by the existing pane
+  poke, and the hook does not repeat that mail.
+- *Identity.* The hook, the watcher and the MCP bridge derive the same name
+  from the configured base and the conversation id, and the bridge registers it
+  by itself before the first tool call, so `get_inbox` works without a manual
+  `register_agent`. One conversation is one agent, never a `-2` duplicate.
 
 **Fallback.** If no host wake transport is available, the message stays in the
 inbox for the `get_inbox` MCP tool.
