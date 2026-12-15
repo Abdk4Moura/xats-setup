@@ -8,6 +8,7 @@ import { wireShutdown } from './daemon/shutdown.js'
 import { acquirePidFile } from './daemon/pid.js'
 import { selectPort } from './daemon/port.js'
 import { resolveLocalDeviceLabel } from './daemon/local-device.js'
+import { overlayDeviceName } from './daemon/overlay-device.js'
 import { isLoopbackHost } from './daemon/network-origin.js'
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js'
@@ -42,7 +43,9 @@ export function parseDaemonCliArgs(
     const tokenExplicit = parseArg('--token')
     const token = tokenExplicit ?? env.CROSS_AGENT_TEAMS_MCP_TOKEN
     const host = parseArg('--host', '127.0.0.1') ?? '127.0.0.1'
-    const localDevice = resolveLocalDeviceLabel(parseArg('--device'))
+    // Explicit --device, else the overlay's name for this device, else the short hostname.
+    const explicitDevice = parseArg('--device')
+    const localDevice = resolveLocalDeviceLabel(explicitDevice ?? overlayDeviceName({ env, home }) ?? undefined)
     const requestedPort = Number(parseArg('--port', '9100'))
     const loopbackCompanion = !process.argv.includes('--no-loopback-companion')
     return {

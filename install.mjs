@@ -24,6 +24,7 @@ import { installOmp } from './lib/omp.mjs';
 import { installAgy, preflightAgyConfig } from './lib/agy.mjs';
 import { installBridge } from './lib/bridge.mjs';
 import { installPeer } from './lib/peer.mjs';
+import { overlayMembershipAnswers } from './lib/overlay-trust-detect.mjs';
 import { enablePeerService, disablePeerService, startPeerService, stopPeerService, restartPeerService, isPeerServiceEnabled } from './lib/peer-service.mjs';
 import { restartDaemon } from './lib/service.mjs';
 import { describeRun, writeManifest } from './lib/manifest.mjs';
@@ -456,6 +457,19 @@ async function main() {
         peerServiceStatus = 'updated (restart failed)';
         log.warn('peer runtime updated but the enabled peer service could not be restarted');
       }
+    } else if (!isDry()) {
+      // Zero config: an overlay that can say which devices are this network's
+      // (tunlion, tailscale) is the opt-in. The listener binds the overlay
+      // address only, and trusts only that overlay's members.
+      const overlay = await overlayMembershipAnswers(path.join(paths.xatsRoot, 'peer'));
+      if (overlay.answers) {
+        try {
+          enablePeerService(paths);
+          peerServiceStatus = `enabled (${overlay.provider} members)`;
+        } catch (error) {
+          log.warn(`peer service not enabled: ${error.message}`);
+        }
+      } else if (overlay.hint) log.info(overlay.hint);
     }
     setStepStatus('peer','done',peerServiceStatus);
   } else setStepStatus('peer','skip','skipped');

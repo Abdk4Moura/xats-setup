@@ -11,10 +11,11 @@ transport. The npm installer remains `xats-setup`; older internal names such as
 - The local agent bus is bound to loopback. It is not exposed to the network by
 default. Enabling the separate peer service is an explicit network-listening
 choice.
-- Discovery finds candidates; it does not grant trust. A new peer still needs
-explicit approval. The current runtime requires manual approval even if saved
-configuration says `shared` or `open`; automatic approval for those modes is not
-implemented.
+- Discovery finds candidates; it does not grant trust. Trust comes from one of
+two places: an explicit manual approval, or (policy `auto` / `overlay-members`)
+the membership answer of an overlay that authenticates source addresses
+(tunlion, tailscale). Saved `shared` and `open` values are not enforced and
+behave as manual.
 - Paired peers communicate directly over HTTPS. Requests are authenticated
 with the peer's Ed25519 key and TLS is pinned to the paired certificate. This
 is not a signed per-message envelope or a sealed relay protocol.
@@ -27,7 +28,8 @@ recognize the peer, not that its messages are safe.
 |---|---|
 | Network → local agent bus | The daemon binds to loopback. The separate peer listener is disabled until explicitly enabled. Loopback is not a per-user access-control boundary against other local processes. |
 | Network → peer listener | Direct HTTPS, pinned peer TLS certificates, and Ed25519 signatures on paired-peer requests. Request timestamps and nonces are checked to limit replay. |
-| Discovery → trust | mDNS and invites identify candidates only. A human approval is required before the peer is added to the local trust store. |
+| Discovery → trust | mDNS and invites identify candidates only. Without an overlay membership provider, a human approval is required before the peer is added to the local trust store. |
+| Overlay → trust | With `overlay-members`, a peer is trusted only while the overlay lists it as a device of this network, only for the xats key bound through the overlay, and only from that device's overlay address. See below. |
 | Paired peer → agents | Only a currently trusted peer can make authenticated federation requests. The message body is still untrusted model input. |
 | Relay → messages | No relay service or sealed-relay mode is shipped. Stage 1 connects peers directly. |
 | Peer → your files | xats transports messages and rosters; it does not provide file transfer. What an agent does with message content is outside the transport boundary. |
@@ -52,6 +54,36 @@ policy helper exists, but the pairing runtime does not call that helper. Thus
 Pairing invites are short-lived credentials used to establish a candidate
 connection. Keep them private and delete them after use. Possession of an invite
 is not itself trust: the inviter still approves the pending request.
+
+## Overlay membership (`overlay-members`)
+
+When the policy is `auto` (the default) and an overlay here can say which device
+sent a connection, the bridge takes identity, trust, naming and addressing from
+that overlay and keeps none of its own: no pairing, no `peers.json`, no prompts.
+One interface (`lib/overlay-trust.mjs`) answers "is this a device of my network,
+which one, and its name"; each overlay is a provider:
+
+| Overlay | Membership | Why the source address is authentic | Name |
+|---|---|---|---|
+| tunlion | `tunlion devices --json`: owner-enrolled, active, non-ephemeral devices. Join-key members (CI runners) are not trusted. | The overlay IPv6 address is a hash of the device key; tunlion routes an address only to the link that proved that key, and its L3 gate drops any packet whose source is not the sending link's own address. | the owner-signed device name |
+| tailscale | `tailscale status --json`: nodes of this tailnet (not nodes shared in), optionally `overlayRestrict: same-user` or `tag:<name>`. | WireGuard admits a packet only from the node key that owns its source address; `tailscale whois` names the node. | the MagicDNS machine name |
+| netbird, zerotier, static | none: their CLIs offer no authenticated address-to-device lookup. Discovery only; manual approval. | | |
+
+Binding: the bridge dials a member's overlay address and reads its signed
+`/info` (only that device receives packets for that address), or accepts a
+`hello` signed by the presented xats key that arrives from a member's address.
+Every later request must be signed by that key and come from that member's
+overlay address. The listener binds the overlay address only.
+
+Revocation: membership is re-read every 15 seconds. A device the overlay no
+longer lists loses its binding at the next read and its agents are removed. If
+the overlay stops answering for 90 seconds, no overlay-bound peer is trusted
+until it answers again.
+
+Limits: trust is per device, not per user on that device; any local process on
+a member device can present itself from that device's address. An overlay
+running in userspace mode (no kernel interface) cannot provide authenticated
+source addresses to the bridge, so no peer is trusted through it.
 
 ## Revocation
 
@@ -86,8 +118,9 @@ accordingly.
 - A malicious approved peer, or prompt injection through a peer's content.
 - Denial of service by an approved peer. Request and body limits reduce some
   resource risks but do not prevent all service disruption.
-- Peer connectivity when direct IP traffic is blocked by NAT, firewall, or
-  routing. Stage 1 does not tunnel around those restrictions.
+- Peer connectivity when neither side can open a connection to the other. When
+  only one side can (a host firewall or NAT on the other), the side that can dial
+  also pushes its roster and pulls the mail addressed to it.
 - Per-message signatures, recipient-sealed relays, offline/internet federation,
   and automatic approval for `shared`/`open`; these are not shipped capabilities.
 

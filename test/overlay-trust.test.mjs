@@ -1,0 +1,567 @@
+// Trust from the overlay ("overlay-members"): a peer is trusted iff the
+// overlay's membership provider says it is a device of this network, and the
+// connection proves it is that device. The provider interface is exercised
+// with a fake provider; tunlion and tailscale parsing with real CLI output
+// shapes (tailscale's status and whois are stubbed: no tailnet here).
+//
+// The overlay is modelled on loopback: each device's "overlay address" is its
+// own 127.0.0.x, and a device only ever sends from its own address, which is
+// the property tunlion's L3 gate enforces on the real overlay (a link's packets
+// must carry that link's key-derived source address).
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import net from 'node:net';
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
+import { fileURLToPath } from 'node:url';
+import { startPeerRuntime } from '../lib/peer-runtime.mjs';
+import { PEER_API_PREFIX, createPeerAuthHeaders, readPeerInfo, requestPeer, signedPeerInfo } from '../lib/peer-transport.mjs';
+import https from 'node:https';
+import { createDeviceIdentity } from '../lib/peer-identity.mjs';
+import { loadOrCreatePeerTlsIdentity } from '../lib/peer-tls.mjs';
+import {
+  OverlayMembership,
+  OverlayTrustStore,
+  canonicalIp,
+  dialHostForMember,
+  effectiveTrustMode,
+} from '../lib/overlay-trust.mjs';
+import {
+  TunlionClient,
+  TunlionMembership,
+  overlayAddressFromKey,
+  parseTunlionMembers,
+  parseTunlionSelf,
+  tunlionSignedName,
+} from '../lib/tunlion.mjs';
+import { TailscaleMembership, parseTailscaleMembers } from '../lib/tailscale.mjs';
+import { defaultPeerConfig, normalizePeerConfig } from '../lib/peer-config.mjs';
+
+const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const daemonEntry = path.join(repoRoot, 'daemon', 'dist', 'cli.js');
+const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+/* ------------------------------ pure parts ------------------------------ */
+
+// Real rows from a live mesh (`tunlion devices --json`, schema 2), trimmed.
+const KEY_BUILD1 = 'faa5bb4f8746192f8c246d2e201ce2ad07e475e6d30b17dc8769134e6dee14ac';
+const KEY_DOVM = '3d0d9df3f6e1f3ae884ee7368b02f29f2eeb8311a1221e83f8c3746a04857f55';
+const KEY_PIXEL = '915bfe2d67573ce190c0f2f4ced2cf6e1f7171bdb2e6e101e73de058601b762f';
+const KEY_NONAME = '1bec8e212651f3ccd9ff4bff1fd7b7bca77e3e0d0b9d1cf94728cc3d7bf140d0';
+const KEY_CI = '0c72fad6e3714ef1cbb10c8bf1dd1885dc8396411928beaa24469aac018dea78';
+const DEVICES = {
+  ok: true,
+  schema: 2,
+  verb: 'devices',
+  data: {
+    devices: [
+      { name: 'build-1 (key faa5 bb4f)', key: KEY_BUILD1, address: 'fdf1:1af7:c30d:4739:2fe6:9e19:e915:4b10', membership: { by: 'owner' }, state: 'active', ephemeral: false, mesh: 'build-1 (key faa5 bb4f).3n4j7hk24h', online: true },
+      { name: 'pixel-6a-915b (key 915b fe2d)', key: KEY_PIXEL, address: 'fdf1:1af7:c30d:1de9:8e04:cf63:4fc5:fc46', membership: { by: 'owner' }, state: 'active', ephemeral: false, mesh: 'x.3n4j7hk24h', online: false },
+      { name: 'key 1bec 8e21', key: KEY_NONAME, address: 'fdf1:1af7:c30d:2f14:fa91:e251:ef1a:5ad', membership: { by: 'owner' }, state: 'active', ephemeral: false, mesh: 'key 1bec 8e21.3n4j7hk24h' },
+      { name: 'ci-worker-dovm-90459', key: KEY_CI, address: 'fdf1:1af7:c30d:c4d3:190a:2dc5:ef76:8ccd', membership: { by: 'key', ephemeral: true, groups: ['ci'] }, state: 'active', ephemeral: true, tier: 'KEY' },
+      { name: 'paired-only', tier: 'PAIRED', state: 'active' },
+    ],
+  },
+};
+
+test('the overlay address is derived from the device key exactly as tunlion derives it', () => {
+  assert.equal(overlayAddressFromKey(KEY_BUILD1), 'fdf1:1af7:c30d:4739:2fe6:9e19:e915:4b10');
+  assert.equal(overlayAddressFromKey(KEY_DOVM), 'fdf1:1af7:c30d:bf95:7742:2ad9:809a:f390');
+  assert.equal(overlayAddressFromKey(KEY_NONAME), 'fdf1:1af7:c30d:2f14:fa91:e251:ef1a:5ad');
+  assert.throws(() => overlayAddressFromKey('zz'), /invalid_tunlion_key/);
+  assert.equal(canonicalIp('::ffff:127.0.0.3'), '127.0.0.3');
+  assert.equal(canonicalIp('[FDF1:1AF7:C30D:0:0:0:0:1]'), 'fdf1:1af7:c30d::1');
+});
+
+test('members are the owner-enrolled, active, non-ephemeral devices, named by their signed name', () => {
+  const { members, others } = parseTunlionMembers(DEVICES);
+  assert.deepEqual(members.map((m) => m.key), [KEY_BUILD1, KEY_PIXEL, KEY_NONAME]);
+  assert.deepEqual(members.map((m) => m.label), ['build-1', 'pixel-6a-915b', null]);
+  assert.equal(members[0].host, 'build-1.3n4j7hk24h');
+  assert.deepEqual(others.map((o) => o.reason).sort(), ['no_key', 'not_owner_enrolled']);
+  // A row whose address is not the one its key derives is not bound to anything.
+  const forged = structuredClone(DEVICES);
+  forged.data.devices[0].address = 'fdf1:1af7:c30d::1';
+  assert.ok(!parseTunlionMembers(forged).members.some((m) => m.key === KEY_BUILD1));
+  assert.throws(() => parseTunlionMembers({ ok: false, error: { code: 'no_identity' } }), /tunlion_devices_unavailable/);
+  assert.equal(tunlionSignedName('mac (key b014 e03d)', 'b014e03dd70855ce3365427b4686df352c0458f0ed20411cae07eba3343be206'), 'mac');
+  assert.equal(tunlionSignedName('mac (key ffff ffff)', 'b014e03dd70855ce3365427b4686df352c0458f0ed20411cae07eba3343be206'), null);
+  assert.equal(tunlionSignedName('Abdul MacBook'), 'abdul-macbook');
+  assert.equal(parseTunlionSelf({ ok: true, name: 'dovm', overlayV6: 'fdf1:1af7:c30d:bf95:7742:2ad9:809a:f390', l3: { mode: 'kernel' } }).label, 'dovm');
+  assert.throws(() => parseTunlionSelf({ ok: true, name: 'x', overlayV6: 'fdf1::1', l3: { mode: 'none' } }), /tunlion_daemon_not_running/);
+});
+
+test('a user whose own tunlion has no identity reads the mesh daemon through sudo -n', async () => {
+  const calls = [];
+  const exec = async (binary, args) => {
+    calls.push([binary, ...args].join(' '));
+    if (binary === 'sudo') return JSON.stringify(DEVICES);
+    return JSON.stringify({ ok: false, error: { code: 'no_identity' } });
+  };
+  // The sudo route needs a root-owned, non-writable binary; use one every Unix has.
+  const rootBin = ['/usr/bin/env', '/bin/sh'].find((file) => { try { const s = fs.statSync(file); return s.uid === 0 && (s.mode & 0o022) === 0; } catch { return false; } });
+  if (!rootBin) return;
+  const client = new TunlionClient({ env: { PATH: '' }, exec, binary: rootBin });
+  const payload = await client.devices();
+  assert.equal(payload.data.devices.length, 5);
+  assert.deepEqual(calls, [`${rootBin} devices --json`, `sudo -n -- ${rootBin} devices --json`]);
+  await client.devices();
+  assert.equal(calls.at(-1), `sudo -n -- ${rootBin} devices --json`, 'the working route is tried first next time');
+  // A binary this user could replace never runs under sudo.
+  const userBin = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'xats-ub-')), 'tunlion');
+  fs.writeFileSync(userBin, '#!/bin/sh\n', { mode: 0o755 });
+  const unsafe = new TunlionClient({ env: { PATH: '' }, exec, binary: userBin });
+  if (process.getuid?.() !== 0) assert.ok(!unsafe.routes().some((route) => route.prefix.includes(userBin)));
+  assert.equal(new TunlionClient({ env: { XATS_TUNLION: 'off' }, binary: '/x/tunlion' }).available(), false);
+});
+
+test('a stale membership answer trusts nobody', async () => {
+  let now = 1_000;
+  const membership = new TunlionMembership({ client: { devices() {}, self() {} }, now: () => now, maxAgeMs: 100 });
+  membership.set({ members: parseTunlionMembers(DEVICES).members, self: { address: '127.0.0.9' } });
+  assert.ok(membership.memberById(KEY_BUILD1));
+  now += 101;
+  assert.equal(membership.memberById(KEY_BUILD1), null);
+  assert.deepEqual(membership.members(), []);
+});
+
+test('a mesh name is dialled only when it resolves to the member own overlay address', async () => {
+  const member = { host: 'build-1.mesh', address: 'fdf1:1af7:c30d:4739:2fe6:9e19:e915:4b10', addresses: ['fdf1:1af7:c30d:4739:2fe6:9e19:e915:4b10'] };
+  assert.equal(await dialHostForMember(member, { resolve: async () => [{ address: member.address }] }), 'build-1.mesh');
+  assert.equal(await dialHostForMember(member, { resolve: async () => [{ address: '203.0.113.7' }] }), member.address);
+  assert.equal(await dialHostForMember(member, { resolve: async () => [{ address: member.address }, { address: '203.0.113.7' }] }), member.address);
+  assert.equal(await dialHostForMember(member, { resolve: async () => { throw new Error('ENOTFOUND'); } }), member.address);
+});
+
+test('policy: auto means overlay members when a provider answers, manual otherwise; unknown values stay manual', () => {
+  assert.equal(defaultPeerConfig().autoApprove, 'auto');
+  assert.equal(effectiveTrustMode('auto', { providerAnswers: true }), 'overlay-members');
+  assert.equal(effectiveTrustMode('auto', { providerAnswers: false }), 'manual');
+  assert.equal(effectiveTrustMode('manual', { providerAnswers: true }), 'manual');
+  assert.equal(effectiveTrustMode('overlay-members', { providerAnswers: false }), 'overlay-members');
+  assert.equal(normalizePeerConfig({ autoApprove: 'yolo' }).autoApprove, 'manual');
+  assert.equal(normalizePeerConfig({ autoApprove: 'overlay-members' }).autoApprove, 'overlay-members');
+  assert.equal(normalizePeerConfig({ overlayRestrict: 'tag:xats' }).overlayRestrict, 'tag:xats');
+  assert.equal(normalizePeerConfig({ overlayRestrict: 'everyone' }).overlayRestrict, '');
+});
+
+// `tailscale status --json` and `tailscale whois --json`, trimmed to the fields used.
+const TS_STATUS = {
+  BackendState: 'Running',
+  Self: { ID: 'nSELF', HostName: 'dovm', DNSName: 'dovm.tail1234.ts.net.', TailscaleIPs: ['100.64.0.1', 'fd7a:115c:a1e0::1'], UserID: 1 },
+  Peer: {
+    'nodekey:aa': { ID: 'nMAC', PublicKey: 'nodekey:aa', HostName: 'Abduls-MacBook', DNSName: 'mac.tail1234.ts.net.', TailscaleIPs: ['100.64.0.2', 'fd7a:115c:a1e0::2'], UserID: 1, Online: true },
+    'nodekey:bb': { ID: 'nCI', PublicKey: 'nodekey:bb', HostName: 'ci', DNSName: 'ci.tail1234.ts.net.', TailscaleIPs: ['100.64.0.3'], UserID: 2, Tags: ['tag:ci'], Online: true },
+    'nodekey:cc': { ID: 'nSHARED', PublicKey: 'nodekey:cc', HostName: 'friend', DNSName: 'friend.other.ts.net.', TailscaleIPs: ['100.64.0.4'], UserID: 3, ShareeNode: true },
+  },
+};
+
+test('tailscale: tailnet nodes are members by machine name; shared-in nodes never; restrict narrows', () => {
+  const all = parseTailscaleMembers(TS_STATUS);
+  assert.deepEqual(all.members.map((m) => m.label), ['mac', 'ci']);
+  assert.equal(all.self.label, 'dovm');
+  assert.equal(all.self.address, '100.64.0.1');
+  assert.ok(all.others.some((o) => o.reason === 'shared_from_another_tailnet'));
+  assert.deepEqual(parseTailscaleMembers(TS_STATUS, { restrict: 'same-user' }).members.map((m) => m.label), ['mac']);
+  assert.deepEqual(parseTailscaleMembers(TS_STATUS, { restrict: 'tag:ci' }).members.map((m) => m.label), ['ci']);
+  assert.throws(() => parseTailscaleMembers({ ...TS_STATUS, BackendState: 'NeedsLogin' }), /tailscale_needslogin/);
+});
+
+test('tailscale: whois names the node that sent a connection; anything else is unknown', async () => {
+  const whois = {
+    '100.64.0.2': { Node: { ID: 7, StableID: 'nMAC', Key: 'nodekey:aa', Addresses: ['100.64.0.2/32', 'fd7a:115c:a1e0::2/128'] } },
+    '100.64.0.4': { Node: { ID: 9, StableID: 'nSHARED', Key: 'nodekey:cc', Addresses: ['100.64.0.4/32'] } },
+    // A lying answer: the node does not own the address asked about.
+    '100.64.0.9': { Node: { ID: 7, StableID: 'nMAC', Key: 'nodekey:aa', Addresses: ['100.64.0.2/32'] } },
+  };
+  const client = { available: () => true, status: async () => TS_STATUS, whois: async (ip) => { if (!whois[ip]) throw new Error('no match'); return whois[ip]; } };
+  const membership = new TailscaleMembership({ client });
+  await membership.refresh();
+  assert.equal((await membership.identify('100.64.0.2'))?.label, 'mac');
+  assert.equal((await membership.identify('::ffff:100.64.0.2'))?.label, 'mac');
+  assert.equal(await membership.identify('100.64.0.4'), null, 'a shared-in node is not a member');
+  assert.equal(await membership.identify('100.64.0.9'), null);
+  assert.equal(await membership.identify('100.64.0.77'), null);
+});
+
+/* ------------------------------- the mesh -------------------------------- */
+
+const LOOPBACK_ALIASES = process.platform === 'linux';
+
+// The provider interface, with nothing behind it but a table.
+class FakeMembership extends OverlayMembership {
+  constructor(self) {
+    super({ name: 'fake' });
+    this.answer = { members: [], self };
+    this.down = false;
+  }
+  async fetch() {
+    if (this.down) throw new Error('overlay_down');
+    return this.answer;
+  }
+}
+
+function member(key, label, address) {
+  return { id: key, name: label, label, address, addresses: [address], host: null, online: true };
+}
+
+async function freePort(host) {
+  const server = net.createServer();
+  await new Promise((resolve, reject) => server.once('error', reject).listen(0, host, resolve));
+  const { port } = server.address();
+  await new Promise((resolve) => server.close(resolve));
+  return port;
+}
+
+async function waitFor(check, timeoutMs = 20_000) {
+  const deadline = Date.now() + timeoutMs;
+  let lastError;
+  while (Date.now() < deadline) {
+    try { const result = await check(); if (result) return result; }
+    catch (error) { lastError = error; }
+    await delay(100);
+  }
+  throw lastError || new Error('tunlion_trust_timeout');
+}
+
+async function startDaemon(base, device) {
+  const dir = path.join(base, `daemon-${device}`);
+  fs.mkdirSync(dir, { recursive: true });
+  const port = await freePort('127.0.0.1');
+  const logs = [];
+  const child = spawn(process.execPath, [daemonEntry, 'daemon', '--port', String(port), '--host', '127.0.0.1',
+    '--db', path.join(dir, 'data.db'), '--pid-file', path.join(dir, 'daemon.pid'), '--device', device], {
+    env: { ...process.env, CROSS_AGENT_TEAMS_MCP_HOME: dir, CROSS_AGENT_TEAMS_MCP_TOKEN: '', XATS_TUNLION: 'off' },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  child.stdout.on('data', (data) => logs.push(data.toString()));
+  child.stderr.on('data', (data) => logs.push(data.toString()));
+  await waitFor(async () => {
+    if (child.exitCode !== null) throw new Error(logs.join(''));
+    const response = await fetch(`http://127.0.0.1:${port}/health`, { signal: AbortSignal.timeout(1000) });
+    return response.ok;
+  });
+  return {
+    port,
+    async close() {
+      if (child.exitCode !== null) return;
+      child.kill('SIGTERM');
+      await Promise.race([once(child, 'exit'), delay(7000)]);
+      if (child.exitCode === null) child.kill('SIGKILL');
+    },
+  };
+}
+
+async function api(port, method, pathname, body) {
+  const response = await fetch(`http://127.0.0.1:${port}${pathname}`, {
+    method,
+    headers: body ? { 'content-type': 'application/json' } : undefined,
+    body: body ? JSON.stringify(body) : undefined,
+    signal: AbortSignal.timeout(5000),
+  });
+  return { status: response.status, data: await response.json() };
+}
+
+async function ok(port, method, pathname, body) {
+  const { status, data } = await api(port, method, pathname, body);
+  if (status < 200 || status >= 300) throw new Error(`${method} ${pathname} -> ${status} ${JSON.stringify(data)}`);
+  return data;
+}
+
+// Three devices: alpha and beta are the owner's; gamma is on the overlay but
+// not a member of alpha's mesh.
+async function mesh(t, { provider = (self) => new FakeMembership(self) } = {}) {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'xats-tunlion-'));
+  const closers = [];
+  t.after(async () => {
+    for (const close of closers.reverse()) { try { await close(); } catch { /* best effort */ } }
+    fs.rmSync(base, { recursive: true, force: true });
+  });
+  const keys = { alpha: 'a'.repeat(64), beta: 'b'.repeat(64), gamma: 'c'.repeat(64) };
+  const addr = { alpha: '127.0.0.2', beta: '127.0.0.3', gamma: '127.0.0.4' };
+  const port = await freePort('127.0.0.1');
+  const devices = {};
+  for (const name of ['alpha', 'beta', 'gamma']) {
+    // The daemon's own label differs from the tunlion name on purpose: the
+    // address other machines use must be the tunlion name.
+    const daemon = await startDaemon(base, `${name}-box`);
+    closers.push(() => daemon.close());
+    const membership = provider({ name, label: name, address: addr[name] }, name);
+    const runtime = await startPeerRuntime({
+      stateDir: path.join(base, `peer-${name}`),
+      port,
+      mdns: false,
+      daemonPort: daemon.port,
+      daemonToken: '',
+      onLog: () => {},
+      federationSyncIntervalMs: 600_000,
+      trustMode: 'overlay-members',
+      membershipProvider: membership,
+      membershipRefreshMs: 600_000,
+      memberDialPorts: [port],
+    });
+    closers.push(() => runtime.close());
+    devices[name] = { daemon, membership, runtime, key: keys[name], address: addr[name] };
+  }
+  if (devices.alpha.membership instanceof FakeMembership) {
+    const owners = [member(keys.alpha, 'alpha', addr.alpha), member(keys.beta, 'beta', addr.beta)];
+    devices.alpha.membership.answer.members = owners;
+    devices.beta.membership.answer.members = owners;
+    // gamma believes alpha is in its mesh; alpha does not list gamma.
+    devices.gamma.membership.answer.members = [member(keys.alpha, 'alpha', addr.alpha), member(keys.gamma, 'gamma', addr.gamma)];
+  }
+  for (const device of Object.values(devices)) await device.membership.refresh();
+  return { base, devices, port, addr, keys };
+}
+
+const rounds = async (...runtimes) => { for (const runtime of runtimes) await runtime.memberRound(); };
+const syncs = async (...runtimes) => { for (const runtime of runtimes) await runtime.federation.syncOnce(); };
+
+test('owner devices federate with no pairing, addressed by their tunlion names', { timeout: 120_000, skip: !LOOPBACK_ALIASES && 'needs 127.0.0.0/8 aliases' }, async (t) => {
+  if (!fs.existsSync(daemonEntry)) return t.skip(`bundled daemon missing: ${daemonEntry}`);
+  const { devices } = await mesh(t);
+  const { alpha, beta } = devices;
+  assert.equal(alpha.runtime.trustMode, 'overlay-members');
+  assert.equal(alpha.runtime.status().trust.listen, '127.0.0.2', 'listens on the overlay address only');
+  await ok(alpha.daemon.port, 'POST', '/api/register', { name: 'alice', team: 'default', agent_type: 'custom' });
+  await ok(beta.daemon.port, 'POST', '/api/register', { name: 'bob', team: 'default', agent_type: 'custom' });
+
+  await rounds(alpha.runtime, beta.runtime);
+  assert.equal(alpha.runtime.trustStore.list().length, 1);
+  assert.equal(alpha.runtime.trustStore.list()[0].label, 'beta');
+  assert.equal(fs.existsSync(path.join(path.dirname(alpha.runtime.federation.labelsPath), 'peers.json')), false, 'no pairing record written');
+
+  await waitFor(async () => {
+    await syncs(alpha.runtime, beta.runtime);
+    const roster = await ok(alpha.daemon.port, 'GET', '/api/agents/all');
+    return roster.agents.some((agent) => agent.name === 'bob' && agent.device === 'beta');
+  });
+  const sent = await api(alpha.daemon.port, 'POST', '/api/send', { from: { team: 'default', name: 'alice' }, to: { team: 'default', name: 'bob:beta' }, body: 'hello beta' });
+  assert.equal(sent.status, 200, JSON.stringify(sent.data));
+  const atBob = await waitFor(async () => {
+    await syncs(alpha.runtime, beta.runtime);
+    return (await ok(beta.daemon.port, 'GET', '/api/inbox?team=default&name=bob&since_event_id=0')).messages.find((m) => m.body === 'hello beta');
+  });
+  assert.equal(atBob.from_device, 'alpha', 'the sender is known by its tunlion name');
+  const reply = await api(beta.daemon.port, 'POST', '/api/send', { from: { team: 'default', name: 'bob' }, to: { team: 'default', name: `${atBob.from_name}:${atBob.from_device}` }, body: 'hello alpha' });
+  assert.equal(reply.status, 200, JSON.stringify(reply.data));
+  await waitFor(async () => {
+    await syncs(alpha.runtime, beta.runtime);
+    return (await ok(alpha.daemon.port, 'GET', '/api/inbox?team=default&name=alice&since_event_id=0')).messages.find((m) => m.body === 'hello alpha' && m.from_device === 'beta');
+  });
+
+});
+
+test('a device that is not a member is refused, however it introduces itself', { timeout: 120_000, skip: !LOOPBACK_ALIASES && 'needs 127.0.0.0/8 aliases' }, async (t) => {
+  if (!fs.existsSync(daemonEntry)) return t.skip(`bundled daemon missing: ${daemonEntry}`);
+  const { devices } = await mesh(t);
+  const { alpha, gamma } = devices;
+  // gamma dials alpha and says hello from its own overlay address.
+  await rounds(alpha.runtime, gamma.runtime);
+  assert.equal(alpha.runtime.trustStore.list().some((peer) => peer.deviceId === gamma.runtime.identity.deviceId), false, 'alpha never trusts gamma');
+  // gamma did bind alpha (alpha is in gamma's view), but alpha refuses its requests.
+  const alphaAtGamma = gamma.runtime.trustStore.list()[0];
+  assert.ok(alphaAtGamma, 'gamma reached alpha');
+  const roster = await requestPeer({ peer: alphaAtGamma, identity: gamma.runtime.identity, method: 'GET', path: `${PEER_API_PREFIX}/agents/roster`, localAddress: gamma.address });
+  assert.equal(roster.status, 403);
+  assert.equal(roster.body.error, 'peer_not_trusted');
+  const hello = await requestPeer({ peer: alphaAtGamma, identity: gamma.runtime.identity, method: 'POST', path: `${PEER_API_PREFIX}/overlay/hello`, body: { info: signedPeerInfo(gamma.runtime.identity, gamma.runtime.tlsIdentity), endpoint: `https://127.0.0.4:${gamma.runtime.peerPort}` }, localAddress: gamma.address });
+  assert.equal(hello.status, 403);
+  assert.equal(hello.body.error, 'not_an_overlay_member');
+  const pair = await requestPeer({ peer: alphaAtGamma, identity: gamma.runtime.identity, method: 'POST', path: `${PEER_API_PREFIX}/pair/request`, body: { mode: 'discovery' }, localAddress: gamma.address });
+  assert.equal(pair.status, 403);
+  assert.equal(pair.body.error, 'pairing_disabled_overlay_members');
+});
+
+test('the binding cannot be spoofed by a non-member on the overlay', { timeout: 120_000, skip: !LOOPBACK_ALIASES && 'needs 127.0.0.0/8 aliases' }, async (t) => {
+  if (!fs.existsSync(daemonEntry)) return t.skip(`bundled daemon missing: ${daemonEntry}`);
+  const { devices } = await mesh(t);
+  const { alpha, beta, gamma } = devices;
+  await rounds(alpha.runtime, beta.runtime);
+  const betaAtAlpha = alpha.runtime.trustStore.get(beta.runtime.identity.deviceId);
+  assert.ok(betaAtAlpha, 'beta is bound at alpha');
+  // What gamma (non-member, own overlay address) sees of alpha: its public info.
+  const alphaUrl = `https://127.0.0.2:${alpha.runtime.peerPort}`;
+  const alphaInfo = await readPeerInfo(alphaUrl, { localAddress: gamma.address });
+  const alphaPin = { deviceId: alphaInfo.device_id, publicKey: alphaInfo.public_key, tlsCertificate: alphaInfo.tls_certificate, tlsFingerprint: alphaInfo.tls_fingerprint, endpoint: alphaUrl };
+
+  // 1. Replay beta's public info in a hello: the request is not signed by beta's key.
+  const betaInfo = await readPeerInfo(`https://127.0.0.3:${beta.runtime.peerPort}`, { localAddress: gamma.address });
+  const replay = await requestPeer({ peer: alphaPin, identity: gamma.runtime.identity, method: 'POST', path: `${PEER_API_PREFIX}/overlay/hello`, body: { info: betaInfo, endpoint: `https://127.0.0.3:${beta.runtime.peerPort}` }, localAddress: gamma.address });
+  assert.notEqual(replay.status, 200);
+  assert.equal(alpha.runtime.trustStore.get(beta.runtime.identity.deviceId)?.deviceId, beta.runtime.identity.deviceId, 'beta binding untouched');
+
+  // 2. Claim beta's device id on an ordinary request: the signature does not verify.
+  const forgedHeaders = createPeerAuthHeaders(gamma.runtime.identity, { method: 'GET', path: `${PEER_API_PREFIX}/agents/roster` });
+  forgedHeaders['x-xats-device-id'] = beta.runtime.identity.deviceId;
+  const forged = await new Promise((resolve, reject) => {
+    const req = https.request(`${alphaUrl}${PEER_API_PREFIX}/agents/roster`, { method: 'GET', headers: forgedHeaders, rejectUnauthorized: false, localAddress: gamma.address, agent: false }, (res) => {
+      const chunks = [];
+      res.on('data', (c) => chunks.push(c));
+      res.on('end', () => resolve({ status: res.statusCode, body: JSON.parse(Buffer.concat(chunks).toString()) }));
+    });
+    req.on('error', reject);
+    req.end();
+  });
+  // Refused before the signature is even checked: beta's id from gamma's address.
+  assert.equal(forged.status, 403);
+  assert.equal(forged.body.error, 'peer_source_mismatch');
+  // And from beta's own address, gamma's signature does not pass for beta.
+  const forgedFromBeta = createPeerAuthHeaders(gamma.runtime.identity, { method: 'GET', path: `${PEER_API_PREFIX}/agents/roster` });
+  forgedFromBeta['x-xats-device-id'] = beta.runtime.identity.deviceId;
+  const forged2 = await new Promise((resolve, reject) => {
+    const req = https.request(`${alphaUrl}${PEER_API_PREFIX}/agents/roster`, { method: 'GET', headers: forgedFromBeta, rejectUnauthorized: false, localAddress: beta.address, agent: false }, (res) => {
+      const chunks = [];
+      res.on('data', (c) => chunks.push(c));
+      res.on('end', () => resolve({ status: res.statusCode, body: JSON.parse(Buffer.concat(chunks).toString()) }));
+    });
+    req.on('error', reject);
+    req.end();
+  });
+  assert.equal(forged2.status, 401);
+  assert.equal(forged2.body.error, 'invalid_peer_signature');
+
+  // 3. Even beta's own xats key is useless from anywhere but beta's overlay address.
+  const stolen = await requestPeer({ peer: alphaPin, identity: beta.runtime.identity, method: 'GET', path: `${PEER_API_PREFIX}/agents/roster`, localAddress: gamma.address });
+  assert.equal(stolen.status, 403);
+  assert.equal(stolen.body.error, 'peer_source_mismatch');
+  const genuine = await requestPeer({ peer: alphaPin, identity: beta.runtime.identity, method: 'GET', path: `${PEER_API_PREFIX}/agents/roster`, localAddress: beta.address });
+  assert.equal(genuine.status, 200, 'the same request from beta address is accepted');
+
+  // 4. A hello with a fresh key from a member's address is how a member
+  //    re-keys; from a non-member address it binds nothing.
+  const intruder = createDeviceIdentity();
+  const intruderTls = await loadOrCreatePeerTlsIdentity(path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'xats-intruder-')), 'tls.json'), { deviceId: intruder.deviceId });
+  const fresh = await requestPeer({ peer: alphaPin, identity: intruder, method: 'POST', path: `${PEER_API_PREFIX}/overlay/hello`, body: { info: signedPeerInfo(intruder, intruderTls), endpoint: 'https://127.0.0.3:1' }, localAddress: gamma.address });
+  assert.equal(fresh.status, 403);
+  assert.equal(alpha.runtime.trustStore.get(intruder.deviceId), null);
+  assert.equal(alpha.runtime.trustStore.get(beta.runtime.identity.deviceId)?.deviceId, beta.runtime.identity.deviceId);
+});
+
+test('a device removed from the overlay loses xats trust at the next check, with no manual step', { timeout: 120_000, skip: !LOOPBACK_ALIASES && 'needs 127.0.0.0/8 aliases' }, async (t) => {
+  if (!fs.existsSync(daemonEntry)) return t.skip(`bundled daemon missing: ${daemonEntry}`);
+  const { devices, keys, addr } = await mesh(t);
+  const { alpha, beta } = devices;
+  await ok(beta.daemon.port, 'POST', '/api/register', { name: 'bob', team: 'default', agent_type: 'custom' });
+  await rounds(alpha.runtime, beta.runtime);
+  await waitFor(async () => {
+    await syncs(alpha.runtime, beta.runtime);
+    return (await ok(alpha.daemon.port, 'GET', '/api/agents/all')).agents.some((agent) => agent.name === 'bob' && agent.device === 'beta');
+  });
+  const alphaAtBeta = beta.runtime.trustStore.list()[0];
+
+  // The owner removes beta: alpha's overlay no longer lists it.
+  alpha.membership.answer.members = [member(keys.alpha, 'alpha', addr.alpha)];
+  await rounds(alpha.runtime);
+  assert.equal(alpha.runtime.trustStore.list().length, 0, 'binding gone');
+  const roster = await requestPeer({ peer: alphaAtBeta, identity: beta.runtime.identity, method: 'GET', path: `${PEER_API_PREFIX}/agents/roster`, localAddress: beta.address });
+  assert.equal(roster.status, 403, 'beta is refused');
+  const hello = await requestPeer({ peer: alphaAtBeta, identity: beta.runtime.identity, method: 'POST', path: `${PEER_API_PREFIX}/overlay/hello`, body: { info: signedPeerInfo(beta.runtime.identity, beta.runtime.tlsIdentity), endpoint: `https://127.0.0.3:${beta.runtime.peerPort}` }, localAddress: beta.address });
+  assert.equal(hello.status, 403, 'and cannot re-introduce itself');
+  const agents = (await ok(alpha.daemon.port, 'GET', '/api/agents/all')).agents;
+  assert.ok(!agents.some((agent) => agent.device === 'beta'), 'its agents are gone from alpha');
+
+  // The overlay stops answering: nothing overlay-bound is trusted (fails closed).
+  alpha.membership.answer.members = [member(keys.alpha, 'alpha', addr.alpha), member(keys.beta, 'beta', addr.beta)];
+  await rounds(alpha.runtime);
+  assert.equal(alpha.runtime.trustStore.list().length, 1, 'back once the overlay lists it again');
+  alpha.membership.snapshot.at -= alpha.membership.maxAgeMs + 1;
+  alpha.membership.down = true;
+  await rounds(alpha.runtime);
+  assert.equal(alpha.runtime.trustStore.list().length, 0, 'a stale answer trusts nobody');
+});
+
+test('a member that cannot be dialled still federates by dialling out', { timeout: 120_000, skip: !LOOPBACK_ALIASES && 'needs 127.0.0.0/8 aliases' }, async (t) => {
+  if (!fs.existsSync(daemonEntry)) return t.skip(`bundled daemon missing: ${daemonEntry}`);
+  const { devices } = await mesh(t);
+  const { alpha, beta } = devices;
+  await ok(alpha.daemon.port, 'POST', '/api/register', { name: 'alice', team: 'default', agent_type: 'custom' });
+  await ok(beta.daemon.port, 'POST', '/api/register', { name: 'bob', team: 'default', agent_type: 'custom' });
+  // beta binds alpha and says hello; alpha binds beta from the hello.
+  await rounds(beta.runtime);
+  const betaRecord = alpha.runtime.trustStore.get(beta.runtime.identity.deviceId);
+  assert.ok(betaRecord, 'alpha bound beta from its hello alone');
+  // Now alpha cannot reach beta at all (a host firewall): point it at a dead port.
+  alpha.runtime.trustStore.bind({ ...betaRecord, endpoint: 'https://127.0.0.3:1' }, betaRecord.overlayMember);
+
+  await waitFor(async () => {
+    await syncs(beta.runtime, alpha.runtime);
+    const a = (await ok(alpha.daemon.port, 'GET', '/api/agents/all')).agents;
+    const b = (await ok(beta.daemon.port, 'GET', '/api/agents/all')).agents;
+    return a.some((agent) => agent.name === 'bob' && agent.device === 'beta') && b.some((agent) => agent.name === 'alice' && agent.device === 'alpha');
+  });
+  const sent = await api(alpha.daemon.port, 'POST', '/api/send', { from: { team: 'default', name: 'alice' }, to: { team: 'default', name: 'bob:beta' }, body: 'pulled, not pushed' });
+  assert.equal(sent.status, 200, JSON.stringify(sent.data));
+  const atBob = await waitFor(async () => {
+    await syncs(beta.runtime, alpha.runtime);
+    return (await ok(beta.daemon.port, 'GET', '/api/inbox?team=default&name=bob&since_event_id=0')).messages.find((m) => m.body === 'pulled, not pushed');
+  });
+  assert.equal(atBob.from_device, 'alpha');
+  await api(beta.daemon.port, 'POST', '/api/send', { from: { team: 'default', name: 'bob' }, to: { team: 'default', name: 'alice:alpha' }, body: 'pushed back' });
+  await waitFor(async () => {
+    await syncs(beta.runtime, alpha.runtime);
+    return (await ok(alpha.daemon.port, 'GET', '/api/inbox?team=default&name=alice&since_event_id=0')).messages.find((m) => m.body === 'pushed back' && m.from_device === 'beta');
+  });
+  // Delivered exactly once although both paths ran.
+  await syncs(beta.runtime, alpha.runtime, beta.runtime);
+  const inbox = (await ok(beta.daemon.port, 'GET', '/api/inbox?team=default&name=bob&since_event_id=0')).messages.filter((m) => m.body === 'pulled, not pushed');
+  assert.equal(inbox.length, 1);
+});
+
+test('the trust store holds no trust of its own', () => {
+  const store = new OverlayTrustStore({ membership: new FakeMembership(null) });
+  assert.throws(() => store.trust({}), /manual_trust_disabled_overlay_members/);
+  assert.throws(() => store.bind({}, 'a'.repeat(64)), /not_an_overlay_member/);
+});
+
+test('tailscale provider end to end: whois decides who may introduce itself', { timeout: 120_000, skip: !LOOPBACK_ALIASES && 'needs 127.0.0.0/8 aliases' }, async (t) => {
+  if (!fs.existsSync(daemonEntry)) return t.skip(`bundled daemon missing: ${daemonEntry}`);
+  // A stubbed tailnet: alpha and beta are nodes; gamma is a node of another tailnet.
+  const nodes = { alpha: { id: 'nA', ip: '127.0.0.2' }, beta: { id: 'nB', ip: '127.0.0.3' }, gamma: { id: 'nG', ip: '127.0.0.4' } };
+  const status = (self) => ({
+    BackendState: 'Running',
+    Self: { ID: nodes[self].id, DNSName: `${self}.tail.ts.net.`, TailscaleIPs: [nodes[self].ip], UserID: 1 },
+    Peer: Object.fromEntries(Object.entries(nodes).filter(([n]) => n !== self).map(([n, v]) => [`nodekey:${n}`, {
+      ID: v.id, PublicKey: `nodekey:${n}`, DNSName: `${n}.tail.ts.net.`, TailscaleIPs: [v.ip], UserID: 1, Online: true, ShareeNode: n === 'gamma' || self === 'gamma',
+    }])),
+  });
+  const whois = async (ip) => {
+    const [name, v] = Object.entries(nodes).find(([, value]) => value.ip === ip) || [];
+    if (!name) throw new Error('no match');
+    return { Node: { StableID: v.id, Key: `nodekey:${name}`, Addresses: [`${ip}/32`] } };
+  };
+  const { devices } = await mesh(t, { provider: (_self, name) => new TailscaleMembership({ client: { available: () => true, status: async () => status(name), whois } }) });
+  const { alpha, beta, gamma } = devices;
+  await ok(beta.daemon.port, 'POST', '/api/register', { name: 'bob', team: 'default', agent_type: 'custom' });
+  await rounds(alpha.runtime, beta.runtime, gamma.runtime);
+  assert.deepEqual(alpha.runtime.trustStore.list().map((p) => p.label), ['beta']);
+  await waitFor(async () => {
+    await syncs(alpha.runtime, beta.runtime);
+    return (await ok(alpha.daemon.port, 'GET', '/api/agents/all')).agents.some((agent) => agent.name === 'bob' && agent.device === 'beta');
+  });
+  const alphaUrl = `https://127.0.0.2:${alpha.runtime.peerPort}`;
+  const info = await readPeerInfo(alphaUrl, { localAddress: gamma.address });
+  const pin = { deviceId: info.device_id, publicKey: info.public_key, tlsCertificate: info.tls_certificate, tlsFingerprint: info.tls_fingerprint, endpoint: alphaUrl };
+  const hello = await requestPeer({ peer: pin, identity: gamma.runtime.identity, method: 'POST', path: `${PEER_API_PREFIX}/overlay/hello`, body: { info: signedPeerInfo(gamma.runtime.identity, gamma.runtime.tlsIdentity), endpoint: `https://127.0.0.4:${gamma.runtime.peerPort}` }, localAddress: gamma.address });
+  assert.equal(hello.status, 403, 'a node shared in from another tailnet is not a member');
+});
+
+test('setup turns the peer service on only when an overlay membership provider answers', async () => {
+  const { overlayMembershipAnswers } = await import('../lib/overlay-trust-detect.mjs');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'xats-detect-'));
+  const tunlionUp = { available: () => true, devices: async () => DEVICES, self: async () => ({ ok: true, name: 'dovm', overlayV6: 'fdf1:1af7:c30d:bf95:7742:2ad9:809a:f390', l3: { mode: 'kernel' } }) };
+  const tunlionDown = { available: () => true, devices: async () => { throw new Error('no_identity'); }, self: async () => { throw new Error('x'); } };
+  const none = { available: () => false };
+  const env = { XATS_OVERLAY: '' };
+  assert.deepEqual((await overlayMembershipAnswers(dir, { env, tunlionClient: tunlionUp, tailscaleClient: none })).provider, 'tunlion');
+  const down = await overlayMembershipAnswers(dir, { env, tunlionClient: tunlionDown, tailscaleClient: none });
+  assert.equal(down.answers, false);
+  assert.match(down.hint, /sudo -n/);
+  assert.equal((await overlayMembershipAnswers(dir, { env, tunlionClient: none, tailscaleClient: { available: () => true, status: async () => TS_STATUS } })).provider, 'tailscale');
+  // An explicit manual choice is respected.
+  fs.writeFileSync(path.join(dir, 'config.json'), JSON.stringify({ version: 1, autoApprove: 'manual' }));
+  assert.equal((await overlayMembershipAnswers(dir, { env, tunlionClient: tunlionUp, tailscaleClient: none })).answers, false);
+});
