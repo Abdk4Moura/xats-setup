@@ -49,11 +49,11 @@ async function startDaemon(_dir, device) {
   const server = http.createServer(async (req, res) => {
     try {
       const url = new URL(req.url || '/', 'http://127.0.0.1');
-      if (req.method === 'GET' && url.pathname === '/health') return sendJson(res, 200, { ok: true });
+      if (req.method === 'GET' && url.pathname === '/health') return sendJson(res, 200, { ok: true, device });
       if (req.method === 'GET' && url.pathname === '/api/agents/all') return sendJson(res, 200, { agents: [...agents.values()] });
       if (req.method === 'GET' && url.pathname === '/api/agents') return sendJson(res, 200, { agents: [...agents.values()].filter((agent) => agent.team === url.searchParams.get('team')) });
       if (req.method === 'GET' && url.pathname === '/api/inbox') {
-        const row = byIdentity.get(`${device}\0${url.searchParams.get('team')}\0${url.searchParams.get('name')}`);
+        const row = byIdentity.get(`${url.searchParams.get('device') || device}\0${url.searchParams.get('team')}\0${url.searchParams.get('name')}`);
         if (!row) return sendJson(res, 404, { error: 'unknown_owner' });
         const since = Number(url.searchParams.get('since_event_id') || 0);
         const messages = (inboxes.get(row.agent_id) || []).filter((message) => message.event_id > since);
@@ -66,17 +66,18 @@ async function startDaemon(_dir, device) {
         if (url.pathname === '/api/register') {
           const team = body.team || 'default';
           const name = body.name;
-          const key = `${device}\0${team}\0${name}`;
+          const rowDevice = body.role === '__peer_shadow__' && body.device ? body.device : device;
+          const key = `${rowDevice}\0${team}\0${name}`;
           const previous = byIdentity.get(key);
           const row = {
-            agent_id: previous?.agent_id || randomUUID(), name, team, device,
+            agent_id: previous?.agent_id || randomUUID(), name, team, device: rowDevice,
             role: body.role || 'default', agent_type: body.agent_type || 'custom',
             agent_type_name: body.agent_type_name || '', model: body.model || '', online: true,
             last_seen_at: new Date().toISOString(),
           };
           agents.set(row.agent_id, row);
           byIdentity.set(key, row);
-          return sendJson(res, 200, { agent_id: row.agent_id });
+          return sendJson(res, 200, { agent_id: row.agent_id, team, name });
         }
         if (url.pathname === '/api/heartbeat') {
           const row = agents.get(body.agent_id);
@@ -89,19 +90,19 @@ async function startDaemon(_dir, device) {
           const row = agents.get(body.agent_id);
           if (!row) return sendJson(res, 404, { error: 'unknown_agent' });
           agents.delete(body.agent_id);
-          byIdentity.delete(`${device}\0${row.team}\0${row.name}`);
+          byIdentity.delete(`${row.device}\0${row.team}\0${row.name}`);
           return sendJson(res, 200, { ok: true });
         }
         if (url.pathname === '/api/send') {
-          const sender = byIdentity.get(`${device}\0${body.from?.team}\0${body.from?.name}`);
+          const sender = byIdentity.get(`${body.from?.device || device}\0${body.from?.team}\0${body.from?.name}`);
           const recipient = body.to?.agent_id
             ? agents.get(body.to.agent_id)
-            : byIdentity.get(`${device}\0${body.to?.team || body.from?.team}\0${body.to?.name}`);
+            : byIdentity.get(`${String(body.to?.name).includes(':') ? String(body.to.name).split(':')[1] : device}\0${body.to?.team || body.from?.team}\0${String(body.to?.name).split(':')[0]}`);
           if (!sender) return sendJson(res, 404, { error: 'unknown_sender' });
           if (!recipient) return sendJson(res, 404, { error: 'unknown_recipient' });
           const message = {
             id: randomUUID(), event_id: ++eventId,
-            from_agent_id: sender.agent_id, from_name: sender.name, from_device: device, from_team: sender.team,
+            from_agent_id: sender.agent_id, from_name: sender.name, from_device: sender.device, from_team: sender.team,
             to_agent_id: recipient.agent_id, to_team: recipient.team,
             subject: body.subject || null, body: body.body, need_reply: body.need_reply === true,
             sent_at: new Date().toISOString(),
@@ -185,18 +186,18 @@ test('CLI invite pairing over a reachable interface enables roster/message feder
   const shadowOnLeft = await waitFor(async () => {
     await left.federation.syncOnce();
     const roster = await daemonRequest(leftDaemon.port, 'GET', '/api/agents/all');
-    return roster.agents.find((agent) => agent.agent_type_name === 'xats-peer-shadow' && agent.name.endsWith('_bob')) || null;
+    return roster.agents.find((agent) => agent.agent_type_name === 'xats-peer-shadow' && agent.name === 'bob' && agent.device === 'right-device') || null;
   });
   const shadowOnRight = await waitFor(async () => {
     await right.federation.syncOnce();
     const roster = await daemonRequest(rightDaemon.port, 'GET', '/api/agents/all');
-    return roster.agents.find((agent) => agent.agent_type_name === 'xats-peer-shadow' && agent.name.endsWith('_alice')) || null;
+    return roster.agents.find((agent) => agent.agent_type_name === 'xats-peer-shadow' && agent.name === 'alice' && agent.device === 'left-device') || null;
   });
   assert.equal(shadowOnLeft.online, true);
   assert.equal(shadowOnRight.online, true);
   const crossTeamShadow = await waitFor(async () => {
     const roster = await daemonRequest(leftDaemon.port, 'GET', '/api/agents/all');
-    return roster.agents.find((agent) => agent.team === 'project-x' && agent.name.endsWith('_charlie')) || null;
+    return roster.agents.find((agent) => agent.team === 'project-x' && agent.name === 'charlie' && agent.device === 'right-device') || null;
   });
   assert.equal(crossTeamShadow.online, true);
 
@@ -213,7 +214,7 @@ test('CLI invite pairing over a reachable interface enables roster/message feder
 
   await daemonRequest(leftDaemon.port, 'POST', '/api/send', {
     from: { team: 'default', name: 'alice' },
-    to: { team: 'default', name: shadowOnLeft.name },
+    to: { team: 'default', name: `${shadowOnLeft.name}:${shadowOnLeft.device}` },
     subject: 'federation test',
     body: 'hello from alice',
   });
@@ -224,7 +225,8 @@ test('CLI invite pairing over a reachable interface enables roster/message feder
     return inbox.messages.find((message) => message.body === 'hello from alice') || null;
   });
   assert.equal(firstDelivery.body, 'hello from alice');
-  assert.match(firstDelivery.from_name, /^xpeer_/);
+  assert.equal(firstDelivery.from_name, 'alice');
+  assert.equal(firstDelivery.from_device, 'left-device');
 
   const duplicatePayload = {
     message_id: `${left.identity.deviceId}:dedupe-case-001`,
@@ -257,7 +259,7 @@ test('CLI invite pairing over a reachable interface enables roster/message feder
 
   await daemonRequest(rightDaemon.port, 'POST', '/api/send', {
     from: { team: 'default', name: 'bob' },
-    to: { team: 'default', name: shadowOnRight.name },
+    to: { team: 'default', name: `${shadowOnRight.name}:${shadowOnRight.device}` },
     subject: 'reply',
     body: 'hello from bob',
   });
@@ -273,7 +275,7 @@ test('CLI invite pairing over a reachable interface enables roster/message feder
   left = null;
   await daemonRequest(rightDaemon.port, 'POST', '/api/send', {
     from: { team: 'default', name: 'bob' },
-    to: { team: 'default', name: shadowOnRight.name },
+    to: { team: 'default', name: `${shadowOnRight.name}:${shadowOnRight.device}` },
     subject: 'reconnect',
     body: 'queued while disconnected',
   });
@@ -297,7 +299,7 @@ test('CLI invite pairing over a reachable interface enables roster/message feder
   assert.equal(afterRevoke.status, 403);
   assert.equal(right.trustStore.get(restartedLeft.identity.deviceId), null);
   const rightRosterAfterRevoke = await daemonRequest(rightDaemon.port, 'GET', '/api/agents/all');
-  assert.equal(rightRosterAfterRevoke.agents.some((agent) => agent.agent_type_name === 'xats-peer-shadow' && agent.name.endsWith('_alice')), false);
+  assert.equal(rightRosterAfterRevoke.agents.some((agent) => agent.agent_type_name === 'xats-peer-shadow' && agent.name === 'alice' && agent.device === 'left-device'), false);
   const removedShadows = await purgePeerShadows({ daemonPort: leftDaemon.port });
   assert.ok(removedShadows >= 1, 'reset cleanup removes remaining peer shadow agents from the local daemon');
 });

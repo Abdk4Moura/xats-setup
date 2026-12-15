@@ -96,7 +96,12 @@ export class SendMessageService {
     if ('error' in legacy) return legacy
     if (!raw.trim().endsWith(']')) {
       const hit = this.agents.findByIdentity({ device: legacy.ok.device, team, name: legacy.ok.name })
-      return hit ? hit.agent_id : { error: 'unknown_recipient' }
+      if (hit) return hit.agent_id
+      // `name:device` names exactly one row. A bare name with no local holder
+      // falls through to the roster: it resolves when exactly one agent on any
+      // device (a peer-mirrored one included) holds it, and is refused with the
+      // candidates otherwise.
+      if (raw.includes(':')) return { error: 'unknown_recipient' }
     }
     const roster = this.db.prepare(
       `SELECT agent_id, device, name FROM agents WHERE team=? AND role != '__channel_proxy__'`

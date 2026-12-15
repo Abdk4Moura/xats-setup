@@ -258,12 +258,12 @@ try {
   const shadow = await waitFor(async () => {
     await workerA.request('sync');
     const roster = await workerA.request('api', { path: '/api/agents/all' });
-    return roster.agents.find((agent) => agent.agent_type_name === 'xats-peer-shadow' && agent.name.endsWith('_bob'));
+    return roster.agents.find((agent) => agent.agent_type_name === 'xats-peer-shadow' && agent.name === 'bob');
   });
   await workerA.request('api', {
     method: 'POST',
     path: '/api/send',
-    body: { from: { team: 'default', name: 'alice' }, to: { team: 'default', name: shadow.name }, subject: 'routed peer E2E', body: 'message across two routed namespaces' },
+    body: { from: { team: 'default', name: 'alice' }, to: { team: 'default', name: `${shadow.name}:${shadow.device}` }, subject: 'routed peer E2E', body: 'message across two routed namespaces' },
   });
   const delivered = await waitFor(async () => {
     await workerA.request('sync');

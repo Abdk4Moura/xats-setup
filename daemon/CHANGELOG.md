@@ -1,5 +1,24 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- Peer shadows carry the remote agent's real name and device label, so
+  `name:device` and unambiguous bare names reach agents on other machines and
+  their mail reads as the real sender. `/api/send` `from` and `/api/inbox` accept
+  an optional `device`; only a `__peer_shadow__` register may name a device other
+  than this one.
+- The derived device label is the short hostname. A label change (derived or
+  `--device`) moves local identities to the new label on start instead of
+  stranding them; a row that exists under both labels stops startup.
+
+### Added
+
+- `/health` reports `device`.
+- `/api/arrivals/wait`: a commit hint for the peer bridge. It carries no mail and
+  is not a delivery path; `/api/inbox` remains the authority.
+
 ## 1.0.0 — first release we own
 
 The predecessor is not a released version of this package: it was a patched

@@ -266,7 +266,7 @@ function dropLegacyTaskContractTables(db: Database.Database): void {
 
 export function applySchema(
   db: Database.Database,
-  opts: { localDevice?: string } = {}
+  opts: { localDevice?: string; unrecordedPriorDevice?: string } = {}
 ): void {
   for (const sql of DDL) db.exec(sql)
   dropLegacyTaskContractTables(db)
@@ -278,6 +278,61 @@ export function applySchema(
   migrateClaudeBindCodeColumns(db)
   migrateAgentsBindingLostColumn(db)
   initLocalDeliverySchema(db)
+  if (opts.localDevice !== undefined) relabelLocalDevice(db, opts.localDevice, opts.unrecordedPriorDevice)
+}
+
+/**
+ * Keep every local identity when this daemon's device label changes.
+ *
+ * Identity is the session key and agent_id, not the label: the label is how
+ * other machines address this bus. Rows are keyed by (device, team, name), so a
+ * new label would otherwise strand every local mailbox under the old one (no
+ * session could reclaim its row, no capability could bind). The daemon records
+ * the label it last ran under and moves exactly those rows to the new label.
+ * A row that would collide with one already under the new label is a real
+ * conflict and stops startup rather than merging two mailboxes.
+ */
+export function relabelLocalDevice(
+  db: Database.Database,
+  localDevice: string,
+  unrecordedPriorDevice?: string,
+): { from: string; moved: number } | null {
+  db.exec(`CREATE TABLE IF NOT EXISTS daemon_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)`)
+  // A database from before the label was recorded was written under the label
+  // that daemon derived itself (unless it ran with --device, which cannot be
+  // recovered and leaves those rows where they are).
+  const recorded = db.prepare(`SELECT value FROM daemon_meta WHERE key='local_device'`).get() as { value: string } | undefined
+  const prior = recorded ?? (unrecordedPriorDevice !== undefined &&
+    db.prepare(`SELECT 1 FROM agents WHERE device = ? LIMIT 1`).get(unrecordedPriorDevice)
+    ? { value: unrecordedPriorDevice } : undefined)
+  const record = db.prepare(
+    `INSERT INTO daemon_meta(key, value) VALUES ('local_device', ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value`
+  )
+  if (!prior) {
+    record.run(localDevice)
+    return null
+  }
+  if (prior.value === localDevice) {
+    if (!recorded) record.run(localDevice)
+    return null
+  }
+  let moved = 0
+  db.transaction(() => {
+    const conflict = db.prepare(
+      `SELECT old.team AS team, old.name AS name FROM agents old
+       JOIN agents cur ON cur.device = ? AND cur.team = old.team AND cur.name = old.name
+       WHERE old.device = ? LIMIT 1`
+    ).get(localDevice, prior.value) as { team: string; name: string } | undefined
+    if (conflict) {
+      throw new Error(
+        `device relabel blocked: (${conflict.team}, ${conflict.name}) exists under both ${prior.value} and ${localDevice}`
+      )
+    }
+    moved = db.prepare(`UPDATE agents SET device = ? WHERE device = ?`).run(localDevice, prior.value).changes
+    record.run(localDevice)
+  })()
+  console.log(`device label changed ${prior.value} -> ${localDevice}: kept ${moved} local identities`)
+  return { from: prior.value, moved }
 }
 
 // The bind code lets the MODEL claim a session (a tool call it authored, which

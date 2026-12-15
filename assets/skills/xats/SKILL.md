@@ -27,7 +27,8 @@ arrives), IMMEDIATELY:
 ## Sending Mail
 
 - `xats_send(to, body, subject?, need_reply?)` -- send a message to another agent
-  by bare name. Cross-machine routing happens automatically via shadows.
+  by bare name, or `name:device` for an agent on another machine. A remote agent
+  keeps its real name and device everywhere, so reply to `from_name:from_device`.
   If `xats_agents` shows a `ref`, address `"Name [ref]"` instead: a ref selects
   exactly one durable identity even across machines or after a rename, and an
   ambiguous bare name is refused with candidates rather than guessed.
