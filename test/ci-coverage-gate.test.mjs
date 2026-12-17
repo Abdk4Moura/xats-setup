@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { assertCoverage, criticalTests } from '../scripts/assert-ci-coverage.mjs';
+import { assertCoverage, criticalTests, NAMESPACE_TESTS } from '../scripts/assert-ci-coverage.mjs';
 
 const files = ['a.test.mjs', 'b.test.mjs'];
 const valid = '# xats-test-files: ' + JSON.stringify(files) + '\n' + criticalTests.map((name, i) => `ok ${i + 1} - ${name}`).join('\n') + '\n# fail 0\n';
@@ -24,9 +24,18 @@ test('coverage gate never accepts skipped critical tests or unknown skips', () =
 test('only explicit platform and namespace capability skips are allowed', () => {
   const osOnly = 'custom supervisor rejection happens before daemon or earlier agent files change';
   const namespace = 'routed invite E2E: isolated peer subnets pair and federate through a router namespace';
-  assert.deepEqual(assertCoverage(valid + `ok 99 - ${namespace} # SKIP capability absent\n`, { files }).skips, [namespace]);
-  const teardown = 'routed E2E teardown: a run interrupted by SIGKILL leaves no namespace, process, link or scratch dir';
-  assert.deepEqual(assertCoverage(valid + `ok 99 - ${teardown} # SKIP requires Linux root with network namespace capability\n`, { files }).skips, [teardown]);
+  const skipped = `ok 99 - ${namespace} # SKIP requires Linux root with network namespace capability\n`;
+  // macOS and Windows have no network namespaces.
+  assert.deepEqual(assertCoverage(valid + skipped, { files, platform: 'darwin' }).skips, [namespace]);
+  // On Linux the skip stands only if the root pass ran the test and it passed.
+  assert.throws(() => assertCoverage(valid + skipped, { files, platform: 'linux' }), /Unexpected skipped/);
+  assert.deepEqual(assertCoverage(valid + skipped, { files, platform: 'linux', rootLog: `ok 1 - ${namespace}\n# fail 0\n` }).skips, [namespace]);
+  assert.throws(() => assertCoverage(valid + skipped, { files, platform: 'linux', rootLog: `ok 1 - ${namespace} # SKIP not root\n# fail 0\n` }), /Unexpected skipped/);
+  assert.throws(() => assertCoverage(valid + skipped, { files, platform: 'linux', rootLog: `ok 1 - ${namespace}\nnot ok 2 - other\n# fail 1\n` }), /Unexpected skipped/);
+  assert.throws(() => assertCoverage(valid + skipped, { files, platform: 'linux', rootLog: '# fail 0\n' }), /Unexpected skipped/);
+  for (const name of NAMESPACE_TESTS) {
+    assert.deepEqual(assertCoverage(valid + `ok 99 - ${name} # SKIP x\n`, { files, platform: 'linux', rootLog: `ok 1 - ${name}\n# fail 0\n` }).skips, [name]);
+  }
   assert.deepEqual(assertCoverage(valid + `ok 99 - ${osOnly} # SKIP Linux only\n`, { files, platform: 'win32' }).skips, [osOnly]);
   assert.throws(() => assertCoverage(valid + `ok 99 - ${osOnly} # SKIP Linux only\n`, { files, platform: 'linux' }), /Unexpected skipped/);
   // The overlay mesh and overlay label tests run on every OS (CI gives macOS
