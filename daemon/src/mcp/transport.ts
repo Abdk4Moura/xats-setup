@@ -1,6 +1,7 @@
 import type { FastifyInstance, FastifyRequest, FastifyReply } from 'fastify'
 import type Database from 'better-sqlite3'
 import { selectRebindCandidate, type LostBinding } from '../daemon/binding-recovery.js'
+import { loopbackClientPid, processAncestry } from '../daemon/peer-process.js'
 
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js'
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js'
@@ -29,6 +30,8 @@ interface Session {
   originInfo: SessionOriginInfo
   capabilityBoundAgentId?: string
   bindAgent: (agentId: string, team: string) => void
+  /** The calling process and its ancestors, read once from the socket (rebind). */
+  callerPids?: number[]
 }
 
 export interface OrphanSessionGcOptions {
@@ -301,8 +304,14 @@ export function mountMcp(
     // the binding lands on a dead one. Zero or several lost identities is refused.
     if (session && body?.method === 'tools/call' &&
         !session.capabilityBoundAgentId && !session.agentIdHolder.current) {
-      const lost = db.prepare('SELECT agent_id, team FROM agents WHERE binding_lost = 1').all() as LostBinding[]
-      const candidate = selectRebindCandidate(lost)
+      const lost = db.prepare('SELECT agent_id, team, runtime_ui_pid FROM agents WHERE binding_lost = 1').all() as LostBinding[]
+      // Several identities lost their binding: which one is calling is read
+      // from the loopback socket's owning process, once per session.
+      if (lost.length > 1 && originInfo.origin === 'local' && session.callerPids === undefined) {
+        const sock = req.raw.socket
+        session.callerPids = processAncestry(loopbackClientPid(sock.remotePort ?? 0, sock.localPort ?? 0))
+      }
+      const candidate = selectRebindCandidate(lost, session.callerPids ?? [])
       if (candidate) {
         session.bindAgent(candidate.agent_id, candidate.team)
         db.prepare('UPDATE agents SET binding_lost = 0 WHERE agent_id = ?').run(candidate.agent_id)

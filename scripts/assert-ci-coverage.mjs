@@ -30,6 +30,7 @@ export const criticalTests = [
   'tasks, read receipts, activity and typed fields',
   'peer federation carries read receipts, activity, typed fields and task reports',
   'a session idle after a blocked turn is woken for the mail it never read; the sender sees the backlog',
+  'after a daemon restart each of several Claude sessions keeps its own identity without re-binding',
 ];
 
 const escape = (name) => name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
