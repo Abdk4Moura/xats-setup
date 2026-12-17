@@ -19,6 +19,8 @@ export interface PublicAgentListRow {
   device: string
   team: string
   role: string
+  /** Free-text purpose label ("lifecycle lane"); null when unset. */
+  purpose: string | null
   name: string
   model: string | null
   session_key: string | null
@@ -49,6 +51,7 @@ export function toPublicAgentRow(row: AgentListRow, ref: string): PublicAgentLis
     device: row.device,
     team: row.team,
     role: row.role,
+    purpose: row.purpose ?? null,
     name: row.name,
     model: row.model,
     session_key: row.session_key,

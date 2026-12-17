@@ -208,6 +208,9 @@ async function start() {
   // as the Pi and opencode adapters do.
   const body = { name: id.name, team: TEAM, agent_type: 'claude-code', session_key: id.sessionKey ?? undefined, name_mode: id.mode, bind_mcp: Boolean(id.sessionKey) };
   if (id.delivery) body.delivery = id.delivery;
+  // What this session is for ("lifecycle lane"), shown to other agents and
+  // carried to other devices. Unset keeps the label the identity already has.
+  if (process.env.XATS_PURPOSE !== undefined) body.purpose = process.env.XATS_PURPOSE;
   // Interactive sessions only: job hooks carry their own delivery and do not
   // recover through register_agent. Omit rather than guess when the ancestor
   // chain does not identify a claude process.
@@ -263,6 +266,9 @@ async function start() {
           '<xats-session>',
           `You are registered on the xats (cross-agent-teams) bus as "${resp.name ?? id.name}"${resp.team ? ` on team ${resp.team}` : ''}.`,
           `If any xats tool reports unknown_agent, call xats_bind with code ${code} once. The code is single use, expires in 15 minutes, and is never something to ask the user for.`,
+          ...(body.purpose === undefined
+            ? ['Once you know what this session is for, call set_purpose with a short label (for example "lifecycle lane") so other agents can tell lanes apart.']
+            : []),
           '</xats-session>',
         ].join('\n'),
       },

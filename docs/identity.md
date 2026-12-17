@@ -15,9 +15,19 @@ A missed heartbeat means "not reachable right now". It does not delete the
 mailbox. The reaper marks the agent offline and keeps its `agent_id`, so a
 reconnecting or resuming session keeps the same identity and its unread mail.
 
-An identity is only removed by the separate retention horizon: 30 days
-continuously offline by default (`agentRetentionDays` in cleanup). Message
-history follows its own 30-day retention.
+An identity is only removed by the separate retention horizon, which depends
+on what kind of identity it is (`planIdentityPrune` in cleanup):
+
+| Class | What it is | Removed after continuously offline for |
+|---|---|---|
+| durable | a Claude Code session with a session key (resumable) | 30 days (`agentRetentionDays`) |
+| one-off | a worker, job, probe or other session without a resumable key | 3 days (`oneOffRetentionDays`) |
+| shadow | the mirror of an agent on another device | 1 day (`shadowRetentionDays`); the peer recreates it when the agent returns |
+
+An identity that still holds undelivered mail is never removed: it is kept
+and named in the daemon log until the mail is read or ages out under the
+30-day message retention. `node scripts/prune-plan.mjs <copy.db>` shows what
+the rule would remove from a database without changing it.
 
 This matters most for hosts without a stable session key. Previously a stale
 registration could be deleted and the next connection issued a *different*

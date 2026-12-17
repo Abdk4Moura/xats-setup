@@ -27,4 +27,12 @@ test('only explicit platform and namespace capability skips are allowed', () => 
   assert.deepEqual(assertCoverage(valid + `ok 99 - ${namespace} # SKIP capability absent\n`, { files }).skips, [namespace]);
   assert.deepEqual(assertCoverage(valid + `ok 99 - ${osOnly} # SKIP Linux only\n`, { files, platform: 'win32' }).skips, [osOnly]);
   assert.throws(() => assertCoverage(valid + `ok 99 - ${osOnly} # SKIP Linux only\n`, { files, platform: 'linux' }), /Unexpected skipped/);
+  // The overlay mesh and overlay label tests run on every OS (CI gives macOS
+  // its loopback aliases; Windows uses a native fake overlay): never a skip.
+  for (const name of ['a device that is not a member is refused, however it introduces itself',
+    'the default device label is the overlay name for this device (tunlion, then tailscale), and survives the overlay being down']) {
+    for (const platform of ['linux', 'darwin', 'win32']) {
+      assert.throws(() => assertCoverage(valid + `ok 99 - ${name} # SKIP needs 127.0.0.0/8 aliases\n`, { files, platform }), /Unexpected skipped/);
+    }
+  }
 });

@@ -55,6 +55,12 @@ jobs:
         run: npm run build:daemon
       - name: Exact source/build API parity
         run: node scripts/check-daemon-routes.mjs
+      # The overlay mesh tests give each device its own loopback address.
+      # Linux and Windows route all of 127.0.0.0/8 to loopback; macOS does not.
+      - name: Loopback aliases for the overlay mesh tests (macOS)
+        if: runner.os == 'macOS'
+        # The list lives in test/helpers/loopback-aliases.mjs, next to the tests.
+        run: for a in $(node test/helpers/loopback-aliases.mjs); do sudo ifconfig lo0 alias "$a" up; done
       - name: Run all tests once and require actual critical coverage
         shell: bash
         run: |

@@ -18,6 +18,9 @@ function resolveBaseUrl(): string {
 const baseUrl = resolveBaseUrl();
 const team = process.env.XATS_TEAM ?? "default";
 const role = process.env.XATS_ROLE ?? "worker";
+// What this session is for ("lifecycle lane"), shown to other agents and
+// carried to other devices. Unset keeps the label the identity already has.
+const purposeField = process.env.XATS_PURPOSE !== undefined ? { purpose: process.env.XATS_PURPOSE } : {};
 function resolveLabel(): string | undefined {
   if (process.env.XATS_LABEL) return process.env.XATS_LABEL;
   try {
@@ -139,6 +142,7 @@ async function register() {
       role,
       agent_type: "custom",
       agent_type_name: "pi",
+      ...purposeField,
       session_key: sessionKey ?? undefined,
       name_mode: nameMode,
       // Ask for the delivery lease so mail wakes this session instead of
@@ -226,7 +230,7 @@ export default function (pi: ExtensionAPI) {
       // Re-registering reissues the lease for this same durable identity.
       await request("/api/register", {
         method: "POST",
-        body: JSON.stringify({ name, team, role, agent_type: "custom", agent_type_name: "pi",
+        body: JSON.stringify({ name, team, role, agent_type: "custom", agent_type_name: "pi", ...purposeField,
           session_key: sessionKey ?? undefined, name_mode: nameMode, local_delivery: Boolean(sessionKey) }),
       }).then((data: any) => {
         if (data?.local_delivery?.token) {
@@ -485,6 +489,7 @@ export default function (pi: ExtensionAPI) {
             role,
             agent_type: "custom",
             agent_type_name: "pi",
+            ...purposeField,
             session_key: sessionKey ?? undefined,
             name_mode: "exact",
           }),

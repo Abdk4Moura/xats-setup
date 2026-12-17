@@ -153,7 +153,11 @@ export async function connectNativeBridge($, { cursorPath, agentId, base, rearm 
     }
   } catch { error = "native receipt capability unavailable"; return wasSelected; }
   // A host that does not expose the plugin root cannot start the bridge.
-  if (typeof $.plugin?.root !== "string" || !$.plugin.root) { error = "native bridge unavailable: no plugin root"; return wasSelected; }
+  // The mod validator accepts only the literal $.plugin.root spelling, so read
+  // it under try instead of optional chaining.
+  let pluginRoot = "";
+  try { pluginRoot = $.plugin.root; } catch { /* host without $.plugin */ }
+  if (typeof pluginRoot !== "string" || !pluginRoot) { error = "native bridge unavailable: no plugin root"; return wasSelected; }
   if (bridge) await stopNativeBridge($);
   const state = { agentId, cursorPath, root: `${home}/.xats/native/${session}`, ownerSocket: socket, socketDir: "", ownerPid: null, pid: null,
     ready: false, everReady: wasSelected, closed: false, peers: [], rawPeers: [],
@@ -163,7 +167,7 @@ export async function connectNativeBridge($, { cursorPath, agentId, base, rearm 
   const timer = $.clock.after(4500, () => { if (!state.ready) { state.closed = true; state.resolve(false); } });
   const token = (await $.env.get("CLAUDE_CODE_MESSAGING_TOKEN")) || "";
   const request = {
-    argv: ["python3", "-I", "-B", `${$.plugin.root}/native/peer.py`,
+    argv: ["python3", "-I", "-B", `${pluginRoot}/native/peer.py`,
       "--state-dir", state.root, "--base", base, "--agent-id", agentId, "--socket", socket],
     env: { CLAUDE_CODE_MESSAGING_TOKEN: String(token), PYTHONDONTWRITEBYTECODE: "1" },
   };

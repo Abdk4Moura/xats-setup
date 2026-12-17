@@ -72,6 +72,9 @@ const XatsRegisterPlugin: Plugin = async (input) => {
   const team = process.env.XATS_TEAM ?? "default"
   const label = process.env.XATS_LABEL
   const role = process.env.XATS_ROLE ?? "worker"
+  // What this session is for ("lifecycle lane"), shown to other agents and
+  // carried to other devices. Unset keeps the label the identity already has.
+  const purposeField = process.env.XATS_PURPOSE !== undefined ? { purpose: process.env.XATS_PURPOSE } : {}
   // The label is a box-level PREFIX only; uniqueness comes from the session
   // suffix below, so two opencode sessions on one box never share an identity.
   const baseName = `${kind}-${hostname}${label ? `-${label}` : ""}`
@@ -144,6 +147,7 @@ const XatsRegisterPlugin: Plugin = async (input) => {
           role,
           agent_type: "custom",
           agent_type_name: kind,
+          ...purposeField,
           session_key: sessionKey ?? undefined,
           name_mode: nameMode,
         }),
@@ -422,6 +426,7 @@ const XatsRegisterPlugin: Plugin = async (input) => {
                 role,
                 agent_type: "custom",
                 agent_type_name: kind,
+                ...purposeField,
                 session_key: sessionKey ?? undefined,
                 name_mode: "exact",
               }),

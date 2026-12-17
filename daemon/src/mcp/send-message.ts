@@ -120,7 +120,13 @@ export class SendMessageService {
     return 'error' in resolved ? resolved : resolved.agent_id
   }
 
-  async send(input: SendInput): Promise<SendResult> {
+  /**
+   * Who a send would reach, without sending. The single resolution rule for
+   * send_message, send_message_by_id and send_fanout.
+   */
+  resolveRecipient(input: Pick<SendInput, 'from' | 'to_agent_id' | 'to_agent_name' | 'to_team'>):
+    | { agent_id: string; fromTeam: string; toTeam: string }
+    | Exclude<SendResult, { message_id: string }> {
     const hasId = typeof input.to_agent_id === 'string' && input.to_agent_id.length > 0
     const hasName = typeof input.to_agent_name === 'string' && input.to_agent_name.length > 0
     if (!hasId && !hasName) return { error: 'missing_recipient' }
@@ -129,15 +135,24 @@ export class SendMessageService {
     if (!fromRow) return { error: 'unknown_recipient' }
     const fromTeam = fromRow.team
     const toTeam = input.to_team ?? fromTeam
-
     let resolvedId: string
     if (hasId) {
       resolvedId = input.to_agent_id!
     } else {
       const resolved = this.resolveAddress(input.to_agent_name!, toTeam, fromRow.device)
-      if (typeof resolved !== 'string') return resolved
+      if (typeof resolved !== 'string') return resolved as Exclude<SendResult, { message_id: string }>
       resolvedId = resolved
     }
+    const row = this.db.prepare(`SELECT team FROM agents WHERE agent_id=?`).get(resolvedId) as { team: string } | undefined
+    if (!row || row.team !== toTeam) return { error: 'unknown_recipient' }
+    return { agent_id: resolvedId, fromTeam, toTeam }
+  }
+
+  async send(input: SendInput): Promise<SendResult> {
+    const target = this.resolveRecipient(input)
+    if ('error' in target) return target
+    const { fromTeam, toTeam } = target
+    const resolvedId = target.agent_id
 
     const rcpt = this.db.prepare(
       `SELECT

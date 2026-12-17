@@ -15,6 +15,8 @@ export interface RegisterInput {
   model?: string
   name: string
   role?: string
+  /** undefined keeps the stored purpose, null clears it (see lib/purpose.ts). */
+  purpose?: string | null
   team?: string
   tmux_pane_id?: string
   session_key?: string
@@ -32,6 +34,7 @@ export interface AgentRow {
   device: string
   team: string
   role: string
+  purpose: string | null
   name: string
   model: string | null
   // The client's session id, so a client that knows only its own session can
@@ -46,6 +49,7 @@ export interface AgentRow {
 
 export interface AgentListRow extends AgentRow {
   online: boolean
+  offline_since: string | null
 }
 
 export interface RuntimeUiPidMatch {
@@ -67,6 +71,7 @@ type DbAgentRow = {
   device: string
   team: string
   role: string
+  purpose: string | null
   name: string
   model: string | null
   // The client's session id, so a client that knows only its own session can
@@ -97,6 +102,7 @@ function toAgentRow(row: DbAgentRow): AgentRow {
     device: row.device,
     team: row.team,
     role: row.role,
+    purpose: row.purpose ?? null,
     name: row.name,
     model: row.model,
     session_key: row.session_key ?? null,
@@ -311,15 +317,17 @@ export class AgentsRepo {
     this.db.prepare(
       `INSERT INTO agents (
          agent_id, agent_type, agent_type_name, device, team, role, name, model, session_key, registered_at, last_seen_at,
-         tmux_pane_id, claude_ui_pid, runtime_ui_pid, delivery_kind, delivery_payload, remote_addr,
+         tmux_pane_id, claude_ui_pid, runtime_ui_pid, delivery_kind, delivery_payload, remote_addr, purpose,
          last_processed_event_id
        )
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
                COALESCE((SELECT MAX(event_id) FROM events), 0))
        ON CONFLICT (device, team, name) DO UPDATE SET
          agent_type = excluded.agent_type,
          agent_type_name = excluded.agent_type_name,
          role = excluded.role,
+         -- An omitted purpose keeps the stored one; an explicit null clears it.
+         purpose = CASE WHEN ? THEN purpose ELSE excluded.purpose END,
          model = excluded.model,
          session_key = COALESCE(excluded.session_key, session_key),
          last_seen_at = excluded.last_seen_at,
@@ -358,6 +366,8 @@ export class AgentsRepo {
       serialized.delivery_kind,
       serialized.delivery_payload,
       input.remote_addr ?? null,
+      input.purpose ?? null,
+      input.purpose === undefined ? 1 : 0,
       preserveExistingDelivery,
       preserveExistingDelivery,
     )
@@ -393,6 +403,12 @@ export class AgentsRepo {
        SET delivery_kind=?, delivery_payload=?
        WHERE agent_id=?`
     ).run(serialized.delivery_kind, serialized.delivery_payload, agent_id)
+  }
+
+  /** Returns false when no such agent exists. `null` clears the label. */
+  setPurpose(agent_id: string, purpose: string | null): boolean {
+    return this.db.prepare(`UPDATE agents SET purpose=? WHERE agent_id=?`)
+      .run(purpose, agent_id).changes === 1
   }
 
   setAgentType(agent_id: string, agent_type: AgentType, agent_type_name?: string | null): void {
@@ -447,6 +463,7 @@ export class AgentsRepo {
          device,
          team,
          role,
+         purpose,
          name,
          model,
          session_key,
@@ -472,6 +489,7 @@ export class AgentsRepo {
       const agent = toAgentRow(row)
       return {
         ...agent,
+        offline_since: row.offline_since ?? null,
         online: row.offline_since === null && isAgentLive(agent, { ttlMs }),
       }
     })
@@ -541,6 +559,7 @@ export class AgentsRepo {
          device,
          team,
          role,
+         purpose,
          name,
          model,
          session_key,

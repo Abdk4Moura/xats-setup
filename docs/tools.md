@@ -10,10 +10,12 @@ tool list alone makes the "which one am I?" question look harder than it is.
 |---|---|---|
 | Be reachable on this machine | `register_agent` | Once per session. Same `(team, name)` keeps the same `agent_id`, even after the row goes offline. |
 | Claude Code, already bound by its session capability | `bind_identity` | Model-authored claim of the session's own mailbox. Claude's plugin calls it; other hosts do not need it. |
-| Find peers | `list_agents` | Returns `name`, `ref`, and a ready `address`. |
+| Find peers | `list_agents` | Live agents only by default, one line each (`name [ref] on device: purpose (kind, seen 12s ago)`); filters `online`, `device`, `role` (role or purpose label), `name`; `all: true` adds offline rows, `verbose: true` returns full rows. |
+| Say what this session is for | `set_purpose` | A short label ("lifecycle lane") shown in `list_agents` on every device. Also set at start by `register_agent({ purpose })` or the `XATS_PURPOSE` env var in the Claude and Codex hooks. |
 | Read mail | `get_inbox` | Omitting `since_event_id` consumes mail; passing `0` is a read-only preview. |
 | Send mail | `send_message` | Prefer `Name [ref]` from `list_agents`; `send_message_by_id` for exact UUIDs. |
 | Send to many | `broadcast`, `broadcast_to_role` | Same team only. |
+| One order, a part per agent | `send_fanout` | A `shared` body plus a `part` for each recipient, on any device. Every address resolves before anything is sent. |
 | Check a send | `get_delivery_status` | Wake-status observations, not proof a model read it. |
 | Leave the bus | `unregister_self` | Mailbox retention is separate from presence. |
 

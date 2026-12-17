@@ -17,6 +17,7 @@ import type { ClaudeBindCapabilities } from '../mcp/claude-bind.js'
 import { LocalDeliveryStore } from '../storage/local-delivery.js'
 import { localArrivalHub } from './local-arrival.js'
 import { mountLocalDeliveryApi } from './local-delivery-api.js'
+import { normalizePurpose } from '../lib/purpose.js'
 
 // Loopback-only, sessionless REST lifeboat. It reuses the SAME service layer as
 // the MCP tools (SendMessageService / GetInboxService / listAgentsForTeam) and
@@ -190,6 +191,9 @@ const registerBodySchema = z.object({
   name: z.string().min(1),
   team: z.string().optional(),
   role: z.string().optional(),
+  // What this session is for ("lifecycle lane"). Omitted keeps the stored
+  // label; null or "" clears it. Validated by lib/purpose.ts.
+  purpose: z.string().nullish(),
   device: z.string().nullish(),
   agent_type: z.string().optional(),
   agent_type_name: z.string().optional(),
@@ -281,6 +285,9 @@ async function handleRegister(ctx: RestCtx, req: FastifyRequest, reply: FastifyR
     })
   if ('error' in deviceResult) return reply.code(400).send({ error: deviceResult.error })
 
+  const purpose = normalizePurpose(data.purpose)
+  if ('error' in purpose) return reply.code(400).send({ error: purpose.error })
+
   let delivery: import('../lib/delivery-spec.js').DeliverySpec | undefined
   if (data.delivery !== undefined) {
     const validated = validateDeliveryForWrite(data.delivery)
@@ -292,6 +299,7 @@ async function handleRegister(ctx: RestCtx, req: FastifyRequest, reply: FastifyR
     name: data.name,
     team: data.team,
     role: data.role,
+    purpose: purpose.ok,
     device: deviceResult.ok,
     agent_type: agentTypeFromString(data.agent_type),
     agent_type_name: data.agent_type_name,
@@ -396,6 +404,7 @@ async function handleWhoami(ctx: RestCtx, req: FastifyRequest, reply: FastifyRep
     name: row.name,
     team: row.team,
     role: row.role,
+    purpose: row.purpose,
     device: row.device,
     agent_type: row.agent_type,
     agent_type_name: row.agent_type_name,
