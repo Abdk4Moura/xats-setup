@@ -16,6 +16,60 @@ export function recordReads(db: Database.Database, agentId: string, messageIds: 
   for (const id of messageIds) stmt.run(id, agentId, at)
 }
 
+/*
+ * The read rule, in one place. A message counts as read by an agent when a
+ * receipt for it exists (message_reads), and a receipt is written in exactly
+ * two cases, both facts the daemon holds itself:
+ *   1. the agent's own implicit get_inbox returned it (recordReads above);
+ *   2. the host confirmed it was delivered into the agent's session: a
+ *      local-delivery or native receipt at one of HOST_ADMITTED_STAGES
+ *      (recordHostAdmitted below).
+ * For a local agent, mail its mailbox cursor has passed is read as well.
+ * Unread counts, the idle wake, delivery warnings and the retention prune all
+ * read receipts through unreadReceiptClause, so they cannot disagree.
+ */
+export const HOST_ADMITTED_STAGES = ['host-queued', 'inbox-consumed', 'model-turn-started', 'replied'] as const
+
+const hasReadsTable = (db: Database.Database): boolean =>
+  Boolean(db.prepare(`SELECT 1 FROM sqlite_master WHERE type='table' AND name='message_reads'`).get())
+
+/** SQL: the message aliased `alias` has no read receipt from the agent `agentExpr`. */
+export function unreadReceiptClause(alias: string, agentExpr: string): string {
+  return `NOT EXISTS (SELECT 1 FROM message_reads r WHERE r.message_id = ${alias}.id AND r.agent_id = ${agentExpr})`
+}
+
+/**
+ * The host took a delivered message into `agentId`'s session. The outbox is
+ * keyed by (agent, event): one broadcast_to_role event stores a message row per
+ * recipient but enqueues them all under the first row's id, so the receipt goes
+ * to every message row of that event addressed to the agent (or to its role).
+ */
+export function recordHostAdmitted(db: Database.Database, agentId: string, eventId: number, atMs = Date.now()): void {
+  if (!hasReadsTable(db)) return
+  db.prepare(
+    `INSERT OR IGNORE INTO message_reads (message_id, agent_id, read_at)
+     SELECT m.id, ?, ? FROM messages m
+      WHERE m.event_id = ? AND (m.to_agent_id = ? OR m.to_agent_id IS NULL)`
+  ).run(agentId, new Date(atMs).toISOString(), eventId, agentId)
+}
+
+/** Receipts for host admissions recorded before this rule existed. Idempotent. */
+export function backfillHostAdmitted(db: Database.Database): number {
+  const has = (t: string) => Boolean(db.prepare(`SELECT 1 FROM sqlite_master WHERE type='table' AND name=?`).get(t))
+  if (!has('message_reads') || !has('local_delivery_outbox') || !has('local_delivery_attempts') || !has('local_delivery_facts')) return 0
+  const stages = HOST_ADMITTED_STAGES.filter((s) => s !== 'inbox-consumed').map((s) => `'${s}'`).join(',')
+  return db.prepare(
+    `INSERT OR IGNORE INTO message_reads (message_id, agent_id, read_at)
+     SELECT m.id, o.agent_id, strftime('%Y-%m-%dT%H:%M:%fZ', MIN(f.observed_at) / 1000.0, 'unixepoch')
+       FROM local_delivery_facts f
+       JOIN local_delivery_attempts a ON a.attempt_id = f.attempt_id
+       JOIN local_delivery_outbox o ON o.message_id = a.message_id AND o.agent_id = a.agent_id
+       JOIN messages m ON m.event_id = o.event_id AND (m.to_agent_id = o.agent_id OR m.to_agent_id IS NULL)
+      WHERE f.stage IN (${stages})
+      GROUP BY m.id, o.agent_id`
+  ).run().changes
+}
+
 export function readsFor(db: Database.Database, messageId: string): ReadReceipt[] {
   return db.prepare('SELECT agent_id, read_at FROM message_reads WHERE message_id=? ORDER BY read_at, agent_id')
     .all(messageId) as ReadReceipt[]
@@ -146,7 +200,8 @@ export function recipientBacklog(db: Database.Database, agentId: string, now = D
   const row = (agent.role === '__peer_shadow__'
     ? db.prepare(`SELECT COUNT(*) n, MIN(sent_at) oldest FROM messages m
         WHERE m.to_agent_id = ? AND NOT EXISTS (SELECT 1 FROM message_reads r WHERE r.message_id = m.id AND r.agent_id = m.to_agent_id)`).get(agentId)
-    : db.prepare(`SELECT COUNT(*) n, MIN(sent_at) oldest FROM messages WHERE to_agent_id = ? AND event_id > ? AND from_agent_id <> to_agent_id`)
+    : db.prepare(`SELECT COUNT(*) n, MIN(sent_at) oldest FROM messages m WHERE m.to_agent_id = ? AND m.event_id > ? AND m.from_agent_id <> m.to_agent_id
+        AND ${unreadReceiptClause('m', 'm.to_agent_id')}`)
       .get(agentId, agent.last_processed_event_id)) as { n: number; oldest: string | null }
   const oldestMs = row.oldest ? Date.parse(row.oldest) : NaN
   return {

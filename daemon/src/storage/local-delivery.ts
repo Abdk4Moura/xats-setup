@@ -1,5 +1,6 @@
 import { createHash, randomBytes, randomUUID } from 'node:crypto'
 import type Database from 'better-sqlite3'
+import { HOST_ADMITTED_STAGES, recordHostAdmitted } from './coordination.js'
 
 export type DeliveryStage = 'stored' | 'claimed' | 'transport-written' | 'host-queued'
   | 'held' | 'inbox-consumed' | 'model-turn-started' | 'replied'
@@ -383,6 +384,8 @@ export class LocalDeliveryStore {
         WHERE message_id=? AND agent_id=?`)
         .run(args.stage, source.attempt_id, source.generation, now, source.message_id, lease.agentId)
       if (args.stage === 'host-queued') {
+        // A native receipt is the same confirmation as an acknowledged one.
+        recordHostAdmitted(this.db, lease.agentId, row.event_id, now)
         // A covering read is proved only by the daemon's own persisted cursor.
         const cursor = this.db.prepare('SELECT last_processed_event_id FROM agents WHERE agent_id=?')
           .get(lease.agentId) as { last_processed_event_id: number } | undefined
@@ -419,6 +422,8 @@ export class LocalDeliveryStore {
         .run(next, now, args.attemptId)
       this.db.prepare('UPDATE local_delivery_outbox SET status = ?, updated_at = ? WHERE attempt_id = ?')
         .run(next, now, args.attemptId)
+      // The host confirmed the message entered the session: delivered and read.
+      if ((HOST_ADMITTED_STAGES as readonly string[]).includes(args.stage)) recordHostAdmitted(this.db, lease.agentId, row.event_id, now)
       return true
     })()
   }

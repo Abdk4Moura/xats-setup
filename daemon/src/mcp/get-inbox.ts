@@ -4,7 +4,7 @@ import { LocalDeliveryStore } from '../storage/local-delivery.js'
 import { localArrivalHub } from '../daemon/local-arrival.js'
 import { authorityLabel } from '../daemon/owner.js'
 import { deserializeFields, type MessageFields } from '../lib/message-fields.js'
-import { recordReads } from '../storage/coordination.js'
+import { recordReads, unreadReceiptClause } from '../storage/coordination.js'
 
 export interface InboxMessage {
   id: string
@@ -41,7 +41,11 @@ export interface InboxResult {
 export class GetInboxService {
   constructor(private db: Database.Database, private agents: AgentsRepo) {}
 
-  get(args: { caller: string; since_event_id?: number; limit?: number }): InboxResult {
+  /**
+   * `unread_only` (explicit since_event_id only): leave out mail the caller has
+   * a read receipt for, e.g. mail the host already delivered into its session.
+   */
+  get(args: { caller: string; since_event_id?: number; limit?: number; unread_only?: boolean }): InboxResult {
     const caller = this.agents.findById(args.caller)
     if (!caller) return { messages: [], has_more: false, last_event_id: args.since_event_id ?? 0 }
     const callerTeam = caller.team
@@ -54,6 +58,7 @@ export class GetInboxService {
     // arg (undefined) reads + advances the stored cursor.
     const implicit = args.since_event_id === undefined
     const effectiveSince = implicit ? storedCursor : args.since_event_id!
+    const unreadOnly = !implicit && args.unread_only === true
 
     // D2: SELECT and the conditional cursor advance happen in the same SQLite
     // transaction so two concurrent default calls cannot both see the same
@@ -70,9 +75,10 @@ export class GetInboxService {
           WHERE m.to_team = ?
             AND m.event_id > ?
             AND ( m.to_agent_id = ? OR (m.to_agent_id IS NULL AND m.to_role IS NOT NULL AND m.to_role = ?) )
+            ${unreadOnly ? `AND ${unreadReceiptClause('m', '?')}` : ''}
           ORDER BY m.event_id ASC
           LIMIT ?`
-      ).all(callerTeam, effectiveSince, args.caller, callerRole ?? '__none__', limit + 1) as Array<
+      ).all(callerTeam, effectiveSince, args.caller, callerRole ?? '__none__', ...(unreadOnly ? [args.caller] : []), limit + 1) as Array<
         Omit<InboxMessage, 'need_reply' | 'authority' | 'fields'> & { need_reply: number; fields: string | null }
       >
       const has_more = rows.length > limit
