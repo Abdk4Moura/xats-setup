@@ -68,12 +68,15 @@ systemctl --user start xats-peer.service
 echo "reverted \$(date -u)" | tee "$BK/REVERTED"
 EOF
 chmod 700 "$BK/revert.sh"
-# Watchdog first, so a failure anywhere below is undone.
+# Watchdog first, so a deploy that dies anywhere below is undone. Its
+# <revert-after-seconds> start when the install has finished ($BK/INSTALLED),
+# so the confirmation window does not shrink on a slow host; if the install
+# never finishes it acts after 600 s plus that window.
 # It acts only if this deploy is still the live one: not confirmed, not already
 # reverted, and no later deploy on this host. A stale watchdog from a deploy
 # that was reverted by hand once restored an old database over a newer deploy.
 detach() { if command -v setsid >/dev/null 2>&1; then setsid "$@"; else nohup "$@"; fi; }
-detach bash -c "sleep $REVERT_AFTER; [ -f '$BK/CONFIRMED' ] && exit 0; [ -f '$BK/REVERTED' ] && exit 0; latest=\$(ls -d '$X'/backups/deploy-[0-9]*Z-* | sort | tail -1); [ \"\$latest\" = '$BK' ] || exit 0; '$BK/revert.sh'" >/dev/null 2>&1 < /dev/null &
+detach bash -c "w=0; while [ ! -f '$BK/INSTALLED' ] && [ \$w -lt 600 ]; do sleep 1; w=\$((w+1)); done; sleep $REVERT_AFTER; [ -f '$BK/CONFIRMED' ] && exit 0; [ -f '$BK/REVERTED' ] && exit 0; latest=\$(ls -d '$X'/backups/deploy-[0-9]*Z-* | sort | tail -1); [ \"\$latest\" = '$BK' ] || exit 0; '$BK/revert.sh'" >/dev/null 2>&1 < /dev/null &
 trap 'echo "deploy step failed; reverting now"; "$BK/revert.sh"' ERR
 
 # --- install ---
@@ -99,5 +102,6 @@ fs.writeFileSync(now, JSON.stringify(m, null, 2) + "\n");
 console.log("manifest components:", m.components.join(","));
 ' "$BK/manifest.json" "$X/manifest.json"
 trap - ERR
+touch "$BK/INSTALLED"
 echo "installed; waiting for confirmation (auto-revert in ${REVERT_AFTER}s)"
 echo "$BK"
