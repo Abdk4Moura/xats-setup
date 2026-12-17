@@ -100,12 +100,20 @@ export function planIdentityPrune(db: Database.Database, opts: CleanupOpts = {})
   }>
 
   const hasMessages = tableExists(db, 'messages') && hasColumn(db, 'messages', 'to_agent_id')
+  const hasRoleMail = hasMessages && hasColumn(db, 'messages', 'to_role') && hasColumn(db, 'messages', 'to_team')
   const hasOutbox = tableExists(db, 'local_delivery_outbox')
+  // What get_inbox would still hand this identity: mail addressed to it, and
+  // mail addressed only to its role in its team, past its cursor. A message
+  // the host admitted through local delivery reached the session. The outbox
+  // is matched by (agent, event), because one broadcast_to_role event stores a
+  // row per recipient but enqueues them all under the first row's id.
   const directUnread = hasMessages ? db.prepare(
     `SELECT COUNT(*) AS n FROM messages m
-     WHERE m.to_agent_id = ? AND m.event_id > ?
+     WHERE m.event_id > @cursor
+       AND (m.to_agent_id = @agent
+            ${hasRoleMail ? `OR (m.to_agent_id IS NULL AND m.to_role IS NOT NULL AND m.to_role = @role AND m.to_team = @team)` : ''})
        ${hasOutbox ? `AND NOT EXISTS (SELECT 1 FROM local_delivery_outbox o
-         WHERE o.message_id = m.id AND o.agent_id = m.to_agent_id AND o.status IN ${HOST_ADMITTED})` : ''}`
+         WHERE o.agent_id = @agent AND o.event_id = m.event_id AND o.status IN ${HOST_ADMITTED})` : ''}`
   ) : null
   const shadowUnread = hasMessages ? db.prepare(
     `SELECT COUNT(*) AS n FROM messages m WHERE m.to_agent_id = ? AND m.sent_at >= ?`
@@ -125,7 +133,12 @@ export function planIdentityPrune(db: Database.Database, opts: CleanupOpts = {})
       unread = shadowUnread ? Number((shadowUnread.get(row.agent_id, since) as { n: number }).n) : 0
     } else {
       unread = directUnread
-        ? Number((directUnread.get(row.agent_id, row.last_processed_event_id ?? 0) as { n: number }).n)
+        ? Number((directUnread.get({
+          agent: row.agent_id,
+          cursor: row.last_processed_event_id ?? 0,
+          role: row.role ?? '',
+          team: row.team ?? '',
+        }) as { n: number }).n)
         : 0
     }
     const candidate: PruneCandidate = {

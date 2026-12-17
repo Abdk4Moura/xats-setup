@@ -36,7 +36,7 @@ function freshDb() {
       agent_id TEXT NOT NULL REFERENCES agents(agent_id) ON DELETE CASCADE,
       session_key TEXT NOT NULL, issued_at TEXT NOT NULL, revoked_at TEXT
     );
-    CREATE TABLE messages(id TEXT PRIMARY KEY, event_id INTEGER, to_agent_id TEXT, sent_at TEXT NOT NULL);
+    CREATE TABLE messages(id TEXT PRIMARY KEY, event_id INTEGER, to_team TEXT NOT NULL DEFAULT 'default', to_agent_id TEXT, to_role TEXT, sent_at TEXT NOT NULL);
     CREATE TABLE message_delivery_status(message_id TEXT NOT NULL);
     CREATE TABLE local_delivery_outbox(message_id TEXT, agent_id TEXT, event_id INTEGER, status TEXT, created_at INTEGER);
     CREATE TABLE local_delivery_attempts(attempt_id TEXT, message_id TEXT);
@@ -53,9 +53,9 @@ function agent(db, id, { type = 'custom', typeName = 'opencode', key = null, rol
     .run(id, type, typeName, key, device, id, offlineDays === null ? null : daysAgo(offlineDays), role, daysAgo(seenDays), cursor)
 }
 let seq = 0
-function mail(db, to, { eventId, sentDays = 0 }) {
+function mail(db, to, { eventId, sentDays = 0, role = null, team = 'default' }) {
   const id = `m${++seq}`
-  db.prepare('INSERT INTO messages(id, event_id, to_agent_id, sent_at) VALUES (?,?,?,?)').run(id, eventId, to, daysAgo(sentDays))
+  db.prepare('INSERT INTO messages(id, event_id, to_team, to_agent_id, to_role, sent_at) VALUES (?,?,?,?,?,?)').run(id, eventId, team, to, role, daysAgo(sentDays))
   return id
 }
 const exists = (db, id) => Boolean(db.prepare('SELECT 1 FROM agents WHERE agent_id=?').get(id))
@@ -148,5 +148,38 @@ test('the plan reads a database without writing it', () => {
     const plan = planIdentityPrune(db, { now: NOW })
     assert.equal(plan.remove.length, 1)
     assert.equal(db.prepare('SELECT COUNT(*) AS n FROM agents').get().n, before)
+  } finally { db.close() }
+})
+
+test('mail addressed only to a role keeps every holder whose cursor has not passed it', () => {
+  const db = freshDb()
+  try {
+    agent(db, 'reviewer-a', { role: 'reviewer', offlineDays: 5, cursor: 10 })
+    agent(db, 'reviewer-b', { role: 'reviewer', offlineDays: 5, cursor: 20 })
+    agent(db, 'worker', { role: 'worker', offlineDays: 5, cursor: 10 })
+    mail(db, null, { eventId: 15, role: 'reviewer' })
+    mail(db, null, { eventId: 16, role: 'reviewer', team: 'other-team' })
+    const plan = planIdentityPrune(db, { now: NOW })
+    assert.deepEqual(plan.kept_unread.map((a) => [a.agent_id, a.unread]), [['reviewer-a', 1]], 'only the holder that has not read it, only its team')
+    assert.deepEqual(plan.remove.map((a) => a.agent_id).sort(), ['reviewer-b', 'worker'])
+    runCleanup(db, { now: NOW })
+    assert.ok(exists(db, 'reviewer-a'), 'the role-only message keeps the identity alive')
+    db.prepare('UPDATE agents SET last_processed_event_id=15 WHERE agent_id=?').run('reviewer-a')
+    runCleanup(db, { now: NOW })
+    assert.equal(exists(db, 'reviewer-a'), false)
+  } finally { db.close() }
+})
+
+test('broadcast_to_role rows the host admitted count as delivered for each recipient', () => {
+  const db = freshDb()
+  try {
+    agent(db, 'r1', { role: 'reviewer', offlineDays: 5 })
+    agent(db, 'r2', { role: 'reviewer', offlineDays: 5 })
+    // One event, a row per recipient; the outbox enqueues both under the first id.
+    db.prepare(`INSERT INTO messages(id, event_id, to_team, to_agent_id, to_role, sent_at) VALUES ('b', 7, 'default', 'r1', 'reviewer', ?), ('b-1', 7, 'default', 'r2', 'reviewer', ?)`).run(daysAgo(5), daysAgo(5))
+    db.prepare(`INSERT INTO local_delivery_outbox VALUES ('b', 'r1', 7, 'host-queued', 0), ('b', 'r2', 7, 'stored', 0)`).run()
+    const plan = planIdentityPrune(db, { now: NOW })
+    assert.deepEqual(plan.remove.map((a) => a.agent_id), ['r1'])
+    assert.deepEqual(plan.kept_unread.map((a) => a.agent_id), ['r2'])
   } finally { db.close() }
 })

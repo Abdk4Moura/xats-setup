@@ -84,6 +84,9 @@ export default Plugin.define({
     const team = process.env.XATS_TEAM ?? "default"
     const label = process.env.XATS_LABEL
     const role = process.env.XATS_ROLE ?? "worker"
+    // What this session is for ("lifecycle lane"), shown to other agents and
+    // carried to other devices. Unset keeps the label the identity already has.
+    const purposeField = process.env.XATS_PURPOSE !== undefined ? { purpose: process.env.XATS_PURPOSE } : {}
     const baseName = `${kind}-${hostname}${label ? `-${label}` : ""}`
     const namesFile = path.join(os.homedir(), ".xats", "names.json")
     const agents = new Map<string, AgentSession>()
@@ -109,6 +112,7 @@ export default Plugin.define({
           role,
           agent_type: "custom",
           agent_type_name: kind,
+          ...purposeField,
           session_key: state.sessionID,
           name_mode: state.nameMode,
         }))
@@ -346,7 +350,7 @@ export default Plugin.define({
           const desired = String(args.name).trim()
           if (!desired) return { content: "name required" }
           try {
-            const result = await jsonRequest(`${XATS_BASE}/api/register`, post({ name: desired, team, role, agent_type: "custom", agent_type_name: kind, session_key: state.sessionID, name_mode: "exact" }))
+            const result = await jsonRequest(`${XATS_BASE}/api/register`, post({ name: desired, team, role, agent_type: "custom", agent_type_name: kind, ...purposeField, session_key: state.sessionID, name_mode: "exact" }))
             const previous = state.agentID
             state.agentID = result.agent_id
             state.name = result.name || desired
