@@ -7,13 +7,14 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import { createRequire } from 'node:module'
 import { fileURLToPath } from 'node:url'
-import { transform } from 'esbuild'
+import { build } from 'esbuild'
 
 const require = createRequire(new URL('../package.json', import.meta.url))
 const Database = require('better-sqlite3')
 async function load(rel) {
   const source = fs.readFileSync(fileURLToPath(new URL(rel, import.meta.url)), 'utf8')
-  const compiled = await transform(source, { loader: 'ts', format: 'esm' })
+  // Bundled, not transformed alone: cleanup.ts imports the read rule from coordination.ts.
+  const compiled = { code: (await build({ entryPoints: [fileURLToPath(new URL(rel, import.meta.url))], bundle: true, format: 'esm', platform: 'node', packages: 'external', write: false, logLevel: 'silent' })).outputFiles[0].text }
   return import(`data:text/javascript;base64,${Buffer.from(compiled.code).toString('base64')}`)
 }
 const { runCleanup, planIdentityPrune, identityClass, describePrune } = await load('../daemon/src/daemon/cleanup.ts')

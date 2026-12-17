@@ -7,7 +7,7 @@
 import fs from 'node:fs';
 import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
-import { transform } from 'esbuild';
+import { build } from 'esbuild';
 
 const args = process.argv.slice(2);
 const dbPath = args.find((a) => !a.startsWith('--'));
@@ -20,7 +20,8 @@ const now = nowIdx >= 0 ? new Date(args[nowIdx + 1]) : new Date();
 const require = createRequire(new URL('../package.json', import.meta.url));
 const Database = require('better-sqlite3');
 const source = fs.readFileSync(fileURLToPath(new URL('../daemon/src/daemon/cleanup.ts', import.meta.url)), 'utf8');
-const compiled = await transform(source, { loader: 'ts', format: 'esm' });
+// Bundled, not transformed alone: cleanup.ts imports the read rule from coordination.ts.
+const compiled = { code: (await build({ entryPoints: [fileURLToPath(new URL('../daemon/src/daemon/cleanup.ts', import.meta.url))], bundle: true, format: 'esm', platform: 'node', packages: 'external', write: false, logLevel: 'silent' })).outputFiles[0].text };
 const { planIdentityPrune } = await import(`data:text/javascript;base64,${Buffer.from(compiled.code).toString('base64')}`);
 
 const db = new Database(dbPath, { readonly: true, fileMustExist: true });
