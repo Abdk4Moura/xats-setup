@@ -26,9 +26,14 @@ async function daemon(t) {
   const app = await buildServer({ dbPath, localDevice: 'dovm' })
   const baseUrl = await app.listen({ port: 0, host: '127.0.0.1' })
   const clients = []
+  // A separate handle on the same WAL database to age rows, as time would.
+  const db = new Database(dbPath)
+  // One teardown, in order: every handle on data.db closes before the
+  // directory is removed (Windows refuses to unlink an open file).
   t.after(async () => {
     for (const c of clients) await c.close().catch(() => {})
     await app.close()
+    db.close()
     fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 })
   })
   const call = async (method, url, body) => {
@@ -43,9 +48,6 @@ async function daemon(t) {
     const reg = await tool('register_agent', { agent_type: 'custom', agent_type_name: 'test', team: 'default', ...registerArgs })
     return { tool, reg }
   }
-  // A separate handle on the same WAL database to age rows, as time would.
-  const db = new Database(dbPath)
-  t.after(() => db.close())
   return { call, mcp, db }
 }
 

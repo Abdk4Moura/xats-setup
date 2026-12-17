@@ -27,4 +27,7 @@ test('only explicit platform and namespace capability skips are allowed', () => 
   assert.deepEqual(assertCoverage(valid + `ok 99 - ${namespace} # SKIP capability absent\n`, { files }).skips, [namespace]);
   assert.deepEqual(assertCoverage(valid + `ok 99 - ${osOnly} # SKIP Linux only\n`, { files, platform: 'win32' }).skips, [osOnly]);
   assert.throws(() => assertCoverage(valid + `ok 99 - ${osOnly} # SKIP Linux only\n`, { files, platform: 'linux' }), /Unexpected skipped/);
+  const aliases = 'owner devices federate with no pairing, addressed by their tunlion names';
+  assert.deepEqual(assertCoverage(valid + `ok 99 - ${aliases} # SKIP needs 127.0.0.0/8 aliases\n`, { files, platform: 'darwin' }).skips, [aliases]);
+  assert.throws(() => assertCoverage(valid + `ok 99 - ${aliases} # SKIP needs 127.0.0.0/8 aliases\n`, { files, platform: 'linux' }), /Unexpected skipped/);
 });

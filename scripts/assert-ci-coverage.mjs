@@ -5,6 +5,11 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
+const LINUX_ONLY_TESTS = new Set([
+  'custom supervisor rejection happens before daemon or earlier agent files change',
+  'owner devices federate with no pairing, addressed by their tunlion names',
+]);
+
 export const criticalTests = [
   'same preferred name from two sessions stays two distinct identities',
   'every REST endpoint the adapters rely on exists and answers',
@@ -34,7 +39,9 @@ export function assertCoverage(log, { files, platform = process.platform }) {
     if (!match) continue;
     const name = match[1];
     const namespace = name === 'routed invite E2E: isolated peer subnets pair and federate through a router namespace';
-    const platformOnly = platform !== 'linux' && name === 'custom supervisor rejection happens before daemon or earlier agent files change';
+    // Linux-only capabilities: a custom supervisor, and 127.0.0.0/8 loopback
+    // aliases (macOS and Windows route only 127.0.0.1 without setup).
+    const platformOnly = platform !== 'linux' && LINUX_ONLY_TESTS.has(name);
     assert.ok(namespace || platformOnly, `Unexpected skipped test: ${name}`);
     skips.push(name);
   }
