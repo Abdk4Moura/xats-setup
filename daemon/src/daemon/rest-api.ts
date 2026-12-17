@@ -243,6 +243,8 @@ const heartbeatBodySchema = z.object({
 const bindCodeBodySchema = z.object({
   agent_id: z.string().min(1),
   bind_token: z.string().regex(/^[0-9a-f]{64}$/),
+}).strict()
+
 // What a runtime hook (the Claude mod, the agy hook, the opencode plugin) or the
 // peer bridge reports about an agent. A tool name without a state records a
 // tool call and leaves busy/idle as last reported.
