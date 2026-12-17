@@ -5,9 +5,17 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-const LINUX_ONLY_TESTS = new Set([
-  'custom supervisor rejection happens before daemon or earlier agent files change',
-  'owner devices federate with no pairing, addressed by their tunlion names',
+// Skips that are a platform capability, not a missing dependency. A test is
+// named with the platforms that may skip it, or declares a known capability as
+// its skip reason. Anything else skipped fails the gate.
+const PLATFORM_SKIPS = new Map([
+  ['custom supervisor rejection happens before daemon or earlier agent files change', ['darwin', 'win32']],
+  ['the default device label is the overlay name for this device (tunlion, then tailscale), and survives the overlay being down', ['win32']],
+]);
+// macOS and Windows route only 127.0.0.1 without setup; the overlay trust
+// tests need several loopback addresses.
+const CAPABILITY_REASONS = new Map([
+  ['needs 127.0.0.0/8 aliases', ['darwin', 'win32']],
 ]);
 
 export const criticalTests = [
@@ -35,13 +43,13 @@ export function assertCoverage(log, { files, platform = process.platform }) {
   }
   const skips = [];
   for (const line of log.split(/\r?\n/)) {
-    const match = line.match(/^\s*ok \d+ - (.*?)\s+# SKIP(?:\s|$)/);
+    const match = line.match(/^\s*ok \d+ - (.*?)\s+# SKIP(?:\s+(.*?))?\s*$/);
     if (!match) continue;
     const name = match[1];
+    const reason = match[2] ?? '';
     const namespace = name === 'routed invite E2E: isolated peer subnets pair and federate through a router namespace';
-    // Linux-only capabilities: a custom supervisor, and 127.0.0.0/8 loopback
-    // aliases (macOS and Windows route only 127.0.0.1 without setup).
-    const platformOnly = platform !== 'linux' && LINUX_ONLY_TESTS.has(name);
+    const platformOnly = (PLATFORM_SKIPS.get(name) ?? []).includes(platform) ||
+      (CAPABILITY_REASONS.get(reason) ?? []).includes(platform);
     assert.ok(namespace || platformOnly, `Unexpected skipped test: ${name}`);
     skips.push(name);
   }
