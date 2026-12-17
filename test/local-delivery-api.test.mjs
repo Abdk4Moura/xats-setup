@@ -295,8 +295,8 @@ test('a host-confirmed delivery counts as read, on the acknowledged and the nati
   assert.equal((await f.post('/api/local-delivery/ack', { attempt_id: hint.attempt_id, stage: 'transport-written' }, f.token)).status, 200)
   assert.equal(await readAt(acked.data.message_id), null, 'written to a transport is not confirmed delivery')
   assert.deepEqual(await inboxUnread(), ['acknowledged into the session'])
-  assert.equal((await f.post('/api/local-delivery/ack', { attempt_id: hint.attempt_id, stage: 'host-queued' }, f.token)).status, 200)
-  assert.ok(await readAt(acked.data.message_id), 'host-queued writes the read receipt')
+  assert.equal((await f.post('/api/local-delivery/ack', { attempt_id: hint.attempt_id, stage: 'host-queued', delivered: 'body' }, f.token)).status, 200)
+  assert.ok(await readAt(acked.data.message_id), 'a host-confirmed body writes the read receipt')
   assert.deepEqual(await inboxUnread(), [])
   assert.equal(await backlog(), 0)
 
@@ -311,7 +311,7 @@ test('a host-confirmed delivery counts as read, on the acknowledged and the nati
   await f.wait(token)
   assert.equal(await readAt(native.data.message_id), null)
   assert.equal((await f.post('/api/local-delivery/ack', { attempt_id: original.attempt_id, stage: 'host-queued',
-    observed_generation: original.generation }, token)).status, 200)
+    observed_generation: original.generation, delivered: 'body' }, token)).status, 200)
   assert.ok(await readAt(native.data.message_id), 'a native host-queued receipt writes the same read receipt')
   assert.deepEqual(await inboxUnread(), [])
 
@@ -320,21 +320,41 @@ test('a host-confirmed delivery counts as read, on the acknowledged and the nati
   const status = await f.withDb((db, { GetDeliveryStatusService }) => new GetDeliveryStatusService(db).get({ caller: sender, message_id: native.data.message_id }))
   assert.ok(status.recipients?.find((r) => r.agent_id === f.recipient.agent_id)?.read_at, JSON.stringify(status))
 
-  // Mail never confirmed stays unread, and get_inbox itself is unchanged.
+  // A notice that only points at get_inbox is confirmed too, but it is not the
+  // message: it stays unread until the body is read.
+  const noticed = await f.send('only a notice reached the session', false)
+  const noticeHint = (await f.wait(token)).json().hints[0]
+  assert.equal((await f.post('/api/local-delivery/ack', { attempt_id: noticeHint.attempt_id, stage: 'host-queued', delivered: 'notice' }, token)).status, 200)
+  assert.equal(await readAt(noticed.data.message_id), null)
+  assert.deepEqual(await inboxUnread(), ['only a notice reached the session'])
+  await f.withDb((db, { GetInboxService, AgentsRepo }) => {
+    const read = new GetInboxService(db, new AgentsRepo(db)).get({ caller: f.recipient.agent_id })
+    assert.deepEqual(read.messages.map((m) => m.body), ['only a notice reached the session'], 'get_inbox hands over the body')
+  })
+
+  // Mail never confirmed stays unread.
   await f.send('not delivered yet', false)
   assert.deepEqual(await inboxUnread(), ['not delivered yet'])
   assert.equal(await backlog(), 1)
 })
 
-test('host admissions recorded before the read rule existed become receipts at start', { skip: !deps, timeout: 30000 }, async t => {
+test('receipts an earlier build wrote for host admissions are dropped once, so get_inbox hands the body over', { skip: !deps, timeout: 30000 }, async t => {
   const f = await fixture(t)
-  const sent = await f.send('admitted under the old rule', false)
+  const sent = await f.send('a notice was admitted, the body never read', false)
   const hint = (await f.wait(f.token)).json().hints[0]
   assert.equal((await f.post('/api/local-delivery/ack', { attempt_id: hint.attempt_id, stage: 'host-queued' }, f.token)).status, 200)
-  await f.withDb((db, services) => {
-    db.prepare('DELETE FROM message_reads').run()
-    const { applySchema } = services
+  await f.withDb((db, { applySchema, GetInboxService, AgentsRepo }) => {
+    // What the earlier build left: a receipt for every host admission. Event
+    // ids issued again after a restore made some of them point at other rows.
+    db.prepare(`INSERT OR IGNORE INTO message_reads (message_id, agent_id, read_at) VALUES (?, ?, ?)`)
+      .run(sent.data.message_id, f.recipient.agent_id, new Date().toISOString())
+    db.prepare(`DELETE FROM daemon_meta WHERE key='host_receipts_dropped'`).run()
     applySchema(db)
-    assert.ok(db.prepare('SELECT 1 FROM message_reads WHERE message_id=? AND agent_id=?').get(sent.data.message_id, f.recipient.agent_id))
+    assert.equal(db.prepare('SELECT 1 FROM message_reads WHERE message_id=?').get(sent.data.message_id), undefined)
+    const read = new GetInboxService(db, new AgentsRepo(db)).get({ caller: f.recipient.agent_id })
+    assert.deepEqual(read.messages.map((m) => m.body), ['a notice was admitted, the body never read'])
+    // A receipt from a real read survives every later start.
+    applySchema(db)
+    assert.ok(db.prepare('SELECT 1 FROM message_reads WHERE message_id=?').get(sent.data.message_id))
   })
 })

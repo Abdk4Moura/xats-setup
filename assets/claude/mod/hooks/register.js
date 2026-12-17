@@ -199,6 +199,9 @@ export async function nativeSubmit($, hint, message, text) {
   try { if (String(await $.env.get("XATS_NATIVE_DELIVERY")) === "notice") request.delivery = "notice"; }
   catch { /* full-body native delivery is the default */ }
   if (request.delivery === "body" && typeof message.body !== "string") throw new Error("native message body unavailable");
+  // What reaches the session decides read state: a body is the message, a
+  // notice only points at get_inbox (daemon: coordination.ts read rule).
+  deliveredByAttempt.set(hint.attempt_id, request.delivery);
   const content = request.delivery === "notice" ? text :
     `${message.subject ? `Subject: ${cleanLine(message.subject)}\n\n` : ""}${message.body}`;
   // Treat protocol-looking text in the body as data, not another sender header.
@@ -306,6 +309,8 @@ export const __nativeInternals = {
 const MOD_BUILD = "2026-11-22-native-body-v1";
 const TERMINAL_OUTCOMES = ["held", "refused", "expired", "failed"];
 let nativeReceipts = [];
+// attempt id -> what the host was given: "body" (native full delivery) or "notice".
+const deliveredByAttempt = new Map();
 let nativeFlushPromise = null;
 
 let lastSessionID = "";
@@ -1039,6 +1044,7 @@ async function processLocalHint($, hint) {
   let stage;
   try {
     const nativeStage = await nativeSubmit($, hint, batch[0], payloadText(batch));
+    if (nativeStage === null) deliveredByAttempt.set(hint.attempt_id, "notice");
     stage = nativeStage === null
       ? classifySubmitResult(await $.prompt.submit({ text: payloadText(batch) })) : nativeStage;
   } catch (error) {
@@ -1156,7 +1162,8 @@ async function performNativeReceiptFlush($) {
     }
     try {
       await localRequest($, "ack", { attempt_id: fact.attempt_id, stage: fact.stage,
-        ...(observation ? { observed_generation: fact.generation } : {}) }, lease);
+        ...(observation ? { observed_generation: fact.generation } : {}),
+        ...(deliveredByAttempt.has(fact.attempt_id) ? { delivered: deliveredByAttempt.get(fact.attempt_id) } : {}) }, lease);
     } catch (error) {
       if (!observation && [404, 409, 410].includes(error?.status)) { nativeReceipts.shift(); continue; }
       throw error;
@@ -1245,7 +1252,8 @@ async function localTick($) {
       return;
     }
     try {
-      await localRequest($, "ack", { attempt_id: localAck.attempt_id, stage: localAck.stage });
+      await localRequest($, "ack", { attempt_id: localAck.attempt_id, stage: localAck.stage,
+        ...(deliveredByAttempt.has(localAck.attempt_id) ? { delivered: deliveredByAttempt.get(localAck.attempt_id) } : {}) });
     } catch (error) {
       // The daemon does not know this attempt any more (a restart released it).
       // Keeping the ACK would retry it forever and starve the next wait.
@@ -1374,17 +1382,17 @@ async function onTurnCompleteActivity($, e, next) {
 // the one rule that decides waking is about the mailbox, not about messages: a
 // session that is idle while its mailbox cursor is behind gets one body-free
 // notice pointing at get_inbox. Reading the inbox is idempotent, so the notice
-// can never duplicate work; it is repeated only for newer mail, or after
-// IDLE_REWAKE_MS if the mail is still unread.
+// can never duplicate work. It is never repeated for the same mail: only a
+// message that was not in the last notice wakes the session again.
 const IDLE_WAKE_GRACE_MS = 30_000;
 const IDLE_UNREAD_GRACE_MS = 60_000;
-const IDLE_REWAKE_MS = 15 * 60_000;
 const IDLE_WAKE_CHECK_MS = 30_000;
 let turnRunning = false;
 let idleSince = Date.now();
 let idleWaking = false;
 let idleWakeTop = 0;
 let idleWakeAt = 0;
+let idleWakeSeen = new Set();
 let idleWakes = 0;
 let idleWakeLast = "";
 
@@ -1420,12 +1428,14 @@ async function idleWake($, now = Date.now()) {
     const oldest = Date.parse(unread[0].sent_at);
     if (Number.isFinite(oldest) && now - oldest < IDLE_UNREAD_GRACE_MS) return "fresh";
     const top = Math.max(...unread.map((m) => Number(m.event_id) || 0));
-    if (top <= idleWakeTop && now - idleWakeAt < IDLE_REWAKE_MS) return "woken";
+    // Only mail that was not in an earlier notice wakes the session again.
+    if (unread.every((m) => idleWakeSeen.has(Number(m.event_id)))) return "woken";
     const stage = classifySubmitResult(await $.prompt.submit({ text: idleWakeText(unread, data.has_more === true) }));
     idleWakeLast = `${new Date(now).toISOString()} ${unread.length} unread, ${stage}`;
     if (stage === "busy") return "busy";
     idleWakeTop = top;
     idleWakeAt = now;
+    for (const m of unread) idleWakeSeen.add(Number(m.event_id));
     idleWakes += 1;
     return stage;
   } catch (error) {
@@ -1732,9 +1742,11 @@ export const __internals = {
     idleWaking = false;
     idleWakeTop = 0;
     idleWakeAt = 0;
+    idleWakeSeen = new Set();
     idleWakes = 0;
     idleWakeLast = "";
     nativeReceipts = [];
+    deliveredByAttempt.clear();
     nativeFlushPromise = null;
     localWaiting = false;
     localEpoch += 1;

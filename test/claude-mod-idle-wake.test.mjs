@@ -106,3 +106,76 @@ test('a session idle after a blocked turn is woken for the mail it never read; t
   const after = await send('fifth order')
   assert.equal(after.data.delivery_warning, undefined, 'fresh unread mail is not a warning')
 })
+
+// 2026-12-17: the idle notice kept listing the same nine messages to a session
+// that had handled them: three old ones its implicit get_inbox never reached
+// (the cursor was far behind) and six the host had delivered natively without a
+// confirmed receipt. get_inbox walked the cursor while the notice used the read
+// receipts, so reading never cleared the notice, and it repeated every 15 min.
+// One unread rule now drives both: get_inbox returns exactly the unread mail
+// and moves the cursor over everything read, and a notice is never repeated for
+// mail it already listed.
+test('a session reads its inbox and the idle notice no longer lists that mail; an unchanged set is never repeated', { skip: !deps, timeout: 30000 }, async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'xats-idle-unread-'))
+  fs.symlinkSync(path.join(root, 'node_modules'), path.join(dir, 'node_modules'), 'junction')
+  const bundle = path.join(dir, 'server.mjs')
+  buildSync({ stdin: { contents: `export { buildServer } from './daemon/src/daemon/server.ts';`, resolveDir: root, loader: 'ts' },
+    outfile: bundle, bundle: true, platform: 'node', format: 'esm', packages: 'external', logLevel: 'silent' })
+  const { buildServer } = await import(pathToFileURL(bundle).href)
+  const app = await buildServer({ dbPath: path.join(dir, 'data.db'), localDevice: 'local-test' })
+  const base = await app.listen({ port: 0, host: '127.0.0.1' })
+  mod.reset()
+  t.after(async () => { mod.reset(); await app.close(); fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }) })
+  const post = async (url, body, token) => {
+    const res = await fetch(base + url, { method: 'POST', headers: { 'content-type': 'application/json', ...(token ? { 'x-xats-delivery-token': token } : {}) }, body: JSON.stringify(body) })
+    return { status: res.status, data: await res.json() }
+  }
+  const get = async (url, token) => {
+    const res = await fetch(base + url, { headers: token ? { 'x-xats-delivery-token': token } : {} })
+    return { status: res.status, data: await res.json() }
+  }
+  const me = await post('/api/register', { name: 'claude-lead', team: 'default', agent_type: 'claude-code', session_key: 'lead-session', bind_mcp: true, local_delivery: true })
+  const token = me.data.local_delivery.token
+  await post('/api/register', { name: 'lane', team: 'default', agent_type: 'custom' })
+  const send = (body) => post('/api/send', { from: { name: 'lane', team: 'default' }, to: { name: 'claude-lead' }, body })
+
+  // One report whose body the host confirmed into the session, two it never confirmed.
+  await send('report delivered and confirmed')
+  const [hint] = (await get('/api/local-delivery/wait?timeout_ms=0', token)).data.hints
+  assert.equal((await post('/api/local-delivery/ack', { attempt_id: hint.attempt_id, stage: 'host-queued', delivered: 'body' }, token)).status, 200)
+  await send('report written, never confirmed')
+  await send('old report the cursor never reached')
+  const Database = require('better-sqlite3')
+  const db = new Database(path.join(dir, 'data.db'))
+  db.prepare(`UPDATE messages SET sent_at = ?`).run(new Date(Date.now() - 30 * 60_000).toISOString())
+  db.close()
+
+  const submits = []
+  const $ = {
+    env: { get: async (key) => (key === 'XATS_BASE' ? base : undefined) },
+    http: { fetch: async (url, init) => { const r = await fetch(url, init); return { ok: r.ok, status: r.status, text: await r.text() } } },
+    prompt: { submit: async (value) => { submits.push(value); return { text: value.text } } },
+    clock: { after: () => {}, every: () => {} },
+    ui: { invalidate: () => {} },
+  }
+  mod.setAgent(me.data.agent_id, 'claude-lead')
+  const next = async (e) => e
+  await mod.onTurnStartActivity($, { text: '', turnId: 't1' }, next)
+  await mod.onTurnCompleteActivity($, { turnId: 't1' }, next)
+  const now = Date.now()
+  assert.equal(await mod.idleWake($, now + 2 * 60_000), 'host-queued')
+  assert.match(submits[0].text, /idle with 2 unread/, 'the confirmed report is not listed')
+
+  // The same set is never listed again, however long the session stays idle.
+  assert.equal(await mod.idleWake($, now + 20 * 60_000), 'woken')
+  assert.equal(await mod.idleWake($, now + 6 * 60 * 60_000), 'woken')
+  assert.equal(submits.length, 1)
+
+  // get_inbox hands over exactly the unread mail, and reading it clears the notice.
+  const read = await get('/api/inbox?team=default&name=claude-lead')
+  assert.deepEqual(read.data.messages.map((m) => m.body).sort(), ['old report the cursor never reached', 'report written, never confirmed'])
+  assert.equal(await mod.idleWake($, now + 7 * 60 * 60_000), 'none')
+  const again = await get('/api/inbox?team=default&name=claude-lead')
+  assert.deepEqual(again.data.messages, [], 'nothing is handed over twice')
+  assert.equal(submits.length, 1)
+})

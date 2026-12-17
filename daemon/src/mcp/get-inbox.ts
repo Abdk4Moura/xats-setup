@@ -41,6 +41,17 @@ export interface InboxResult {
 export class GetInboxService {
   constructor(private db: Database.Database, private agents: AgentsRepo) {}
 
+  /** The highest event id up to which every message for the caller is read. */
+  private readThrough(caller: string, team: string, role: string | undefined, from: number): number {
+    const mine = `m.to_team = ? AND m.event_id > ? AND ( m.to_agent_id = ? OR (m.to_agent_id IS NULL AND m.to_role IS NOT NULL AND m.to_role = ?) )`
+    const params = [team, from, caller, role ?? '__none__']
+    const firstUnread = this.db.prepare(`SELECT MIN(m.event_id) e FROM messages m WHERE ${mine} AND ${unreadReceiptClause('m', '?')}`)
+      .get(...params, caller) as { e: number | null }
+    if (firstUnread.e !== null) return firstUnread.e - 1
+    const last = this.db.prepare(`SELECT MAX(m.event_id) e FROM messages m WHERE ${mine}`).get(...params) as { e: number | null }
+    return last.e ?? from
+  }
+
   /**
    * `unread_only` (explicit since_event_id only): leave out mail the caller has
    * a read receipt for, e.g. mail the host already delivered into its session.
@@ -75,10 +86,10 @@ export class GetInboxService {
           WHERE m.to_team = ?
             AND m.event_id > ?
             AND ( m.to_agent_id = ? OR (m.to_agent_id IS NULL AND m.to_role IS NOT NULL AND m.to_role = ?) )
-            ${unreadOnly ? `AND ${unreadReceiptClause('m', '?')}` : ''}
+            ${unreadOnly || implicit ? `AND ${unreadReceiptClause('m', '?')}` : ''}
           ORDER BY m.event_id ASC
           LIMIT ?`
-      ).all(callerTeam, effectiveSince, args.caller, callerRole ?? '__none__', ...(unreadOnly ? [args.caller] : []), limit + 1) as Array<
+      ).all(callerTeam, effectiveSince, args.caller, callerRole ?? '__none__', ...(unreadOnly || implicit ? [args.caller] : []), limit + 1) as Array<
         Omit<InboxMessage, 'need_reply' | 'authority' | 'fields'> & { need_reply: number; fields: string | null }
       >
       const has_more = rows.length > limit
@@ -89,18 +100,25 @@ export class GetInboxService {
         fields: deserializeFields(row.fields),
       }))
       const last_event_id = trimmed.length > 0 ? trimmed[trimmed.length - 1].event_id : effectiveSince
-      if (implicit && last_event_id > storedCursor) {
-        this.db.prepare(
-          `UPDATE agents
-              SET last_processed_event_id = ?
-            WHERE agent_id = ? AND last_processed_event_id < ?`
-        ).run(last_event_id, args.caller, last_event_id)
-      }
-      if (implicit) new LocalDeliveryStore(this.db).consumeThrough(args.caller, last_event_id)
       // The read receipt is this implicit read and nothing else: an explicit
       // since_event_id is inspection (the peer bridge reads mirrors that way)
       // and never tells a sender its message was read.
       if (implicit) recordReads(this.db, args.caller, trimmed.map(m => m.id))
+      // An implicit read returns what the caller has not read (the one unread
+      // rule in coordination.ts: mail the host delivered into the session is
+      // read already), so the cursor moves over everything up to the first
+      // message that is still unread, read here or before.
+      if (implicit) {
+        const cursor = this.readThrough(args.caller, callerTeam, callerRole, storedCursor)
+        if (cursor > storedCursor) {
+          this.db.prepare(
+            `UPDATE agents
+                SET last_processed_event_id = ?
+              WHERE agent_id = ? AND last_processed_event_id < ?`
+          ).run(cursor, args.caller, cursor)
+          new LocalDeliveryStore(this.db).consumeThrough(args.caller, cursor)
+        }
+      }
       return { messages: trimmed, has_more, last_event_id }
     })
     const result = tx()
