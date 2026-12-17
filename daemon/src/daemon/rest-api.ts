@@ -168,7 +168,8 @@ async function handleInbox(ctx: RestCtx, req: FastifyRequest, reply: FastifyRepl
   const owner = ctx.agents.findByIdentity({ device, team, name })
   if (!owner) return reply.code(404).send({ error: 'unknown_owner' })
 
-  const result = await wrapStorage(() => ctx.inboxSvc.get({ caller: owner.agent_id, since_event_id }))
+  const unread_only = query.unread === '1' || query.unread === 'true'
+  const result = await wrapStorage(() => ctx.inboxSvc.get({ caller: owner.agent_id, since_event_id, unread_only }))
   if (isErrorResult(result)) {
     return reply.code(503).send({ error: result.error })
   }

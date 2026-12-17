@@ -27,7 +27,7 @@ import { installPeer } from './lib/peer.mjs';
 import { overlayMembershipAnswers } from './lib/overlay-trust-detect.mjs';
 import { enablePeerService, disablePeerService, startPeerService, stopPeerService, restartPeerService, isPeerServiceEnabled } from './lib/peer-service.mjs';
 import { restartDaemon } from './lib/service.mjs';
-import { describeRun, writeManifest } from './lib/manifest.mjs';
+import { describeRun, writeManifest, mergeComponents } from './lib/manifest.mjs';
 import { reset } from './lib/reset.mjs';
 import { BASE_URL as DEFAULT_BASE, PORT as DEFAULT_PORT } from './lib/constants.mjs';
 import { ensureDir } from './lib/log.mjs';
@@ -508,7 +508,7 @@ async function main() {
       version: VERSION,
       updatedAt: new Date().toISOString(),
       platform: process.platform,
-      components: [...opts.components],
+      components: mergeComponents(prior?.components, [...opts.components], ALL),
       daemonEntry: lay ? lay.entry : null,
       port,
       label: readLabelFile(paths),

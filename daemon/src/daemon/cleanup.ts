@@ -1,4 +1,5 @@
 import type Database from 'better-sqlite3'
+import { HOST_ADMITTED_STAGES, unreadReceiptClause } from '../storage/coordination.js'
 
 export interface CleanupOpts {
   maxAgeDays?: number
@@ -38,7 +39,7 @@ const SHADOW_TYPE_NAME = 'xats-peer-shadow'
 // or after it, may not have been forwarded.
 const SHADOW_FORWARD_SLACK_MS = 3 * 60 * 1000
 // Local delivery stages that mean the host took the message into the session.
-const HOST_ADMITTED = `('host-queued','inbox-consumed','model-turn-started','replied')`
+const HOST_ADMITTED = `(${HOST_ADMITTED_STAGES.map((s) => `'${s}'`).join(',')})`
 
 function tableExists(db: Database.Database, name: string): boolean {
   return Boolean(db.prepare(`SELECT 1 FROM sqlite_master WHERE type='table' AND name=?`).get(name))
@@ -113,7 +114,8 @@ export function planIdentityPrune(db: Database.Database, opts: CleanupOpts = {})
        AND (m.to_agent_id = @agent
             ${hasRoleMail ? `OR (m.to_agent_id IS NULL AND m.to_role IS NOT NULL AND m.to_role = @role AND m.to_team = @team)` : ''})
        ${hasOutbox ? `AND NOT EXISTS (SELECT 1 FROM local_delivery_outbox o
-         WHERE o.agent_id = @agent AND o.event_id = m.event_id AND o.status IN ${HOST_ADMITTED})` : ''}`
+         WHERE o.agent_id = @agent AND o.event_id = m.event_id AND o.status IN ${HOST_ADMITTED})` : ''}
+       ${tableExists(db, 'message_reads') ? `AND ${unreadReceiptClause('m', '@agent')}` : ''}`
   ) : null
   const shadowUnread = hasMessages ? db.prepare(
     `SELECT COUNT(*) AS n FROM messages m WHERE m.to_agent_id = ? AND m.sent_at >= ?`

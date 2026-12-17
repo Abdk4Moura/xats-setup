@@ -4,13 +4,14 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import { createRequire } from 'node:module'
 import { fileURLToPath } from 'node:url'
-import { transform } from 'esbuild'
+import { build } from 'esbuild'
 
 const require = createRequire(new URL('../package.json', import.meta.url))
 const Database = require('better-sqlite3')
 const sourcePath = fileURLToPath(new URL('../daemon/src/daemon/cleanup.ts', import.meta.url))
 const source = fs.readFileSync(sourcePath, 'utf8')
-const compiled = await transform(source, { loader: 'ts', format: 'esm' })
+// Bundled, not transformed alone: cleanup.ts imports the read rule from coordination.ts.
+const compiled = { code: (await build({ entryPoints: [sourcePath], bundle: true, format: 'esm', platform: 'node', packages: 'external', write: false, logLevel: 'silent' })).outputFiles[0].text }
 const { runCleanup } = await import(`data:text/javascript;base64,${Buffer.from(compiled.code).toString('base64')}`)
 const isoDaysBefore = (now, days) => new Date(now.getTime() - days * 86400_000).toISOString()
 

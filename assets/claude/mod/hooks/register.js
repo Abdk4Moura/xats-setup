@@ -1412,7 +1412,8 @@ async function idleWake($, now = Date.now()) {
     const cursor = await readMailboxCursor($, base);
     if (cursor === null) return "no-cursor";
     const data = await readJson($,
-      `${base}/api/inbox?team=${encodeURIComponent(team)}&name=${encodeURIComponent(agentName)}&since_event_id=${cursor}`);
+      // unread=1: mail the host already delivered into this session is read.
+      `${base}/api/inbox?team=${encodeURIComponent(team)}&name=${encodeURIComponent(agentName)}&since_event_id=${cursor}&unread=1`);
     const unread = (Array.isArray(data.messages) ? data.messages : []).filter((m) => m && m.from_agent_id !== agentId);
     if (!unread.length) return "none";
     // Fresh mail belongs to the per-message path; only mail that waited is ours.
