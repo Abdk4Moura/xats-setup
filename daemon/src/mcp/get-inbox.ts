@@ -41,6 +41,36 @@ export interface InboxResult {
 export class GetInboxService {
   constructor(private db: Database.Database, private agents: AgentsRepo) {}
 
+  /**
+   * Mark the caller's own mail read through an event id without returning it:
+   * for a session whose mail was handled another way (delivered natively
+   * before the read rule recorded it) and that must not pull hundreds of old
+   * bodies into its context. Only the caller's own mailbox is touched.
+   */
+  markRead(args: { caller: string; through_event_id: number }): { marked: number; cursor: number } | { error: string } {
+    if (!Number.isSafeInteger(args.through_event_id) || args.through_event_id < 0) return { error: 'invalid_through_event_id' }
+    const row = this.db.prepare('SELECT team, role, last_processed_event_id FROM agents WHERE agent_id=?')
+      .get(args.caller) as { team: string; role: string; last_processed_event_id: number } | undefined
+    if (!row) return { error: 'unknown_agent' }
+    const result = this.db.transaction(() => {
+      const marked = this.db.prepare(
+        `INSERT OR IGNORE INTO message_reads (message_id, agent_id, read_at)
+         SELECT m.id, ?, ? FROM messages m
+          WHERE m.to_team = ? AND m.event_id <= ?
+            AND ( m.to_agent_id = ? OR (m.to_agent_id IS NULL AND m.to_role IS NOT NULL AND m.to_role = ?) )`
+      ).run(args.caller, new Date().toISOString(), row.team, args.through_event_id, args.caller, row.role ?? '__none__').changes
+      const cursor = this.readThrough(args.caller, row.team, row.role, row.last_processed_event_id)
+      if (cursor > row.last_processed_event_id) {
+        this.db.prepare('UPDATE agents SET last_processed_event_id = ? WHERE agent_id = ? AND last_processed_event_id < ?')
+          .run(cursor, args.caller, cursor)
+        new LocalDeliveryStore(this.db).consumeThrough(args.caller, cursor)
+      }
+      return { marked, cursor: Math.max(cursor, row.last_processed_event_id) }
+    })()
+    localArrivalHub(this.db).publish()
+    return result
+  }
+
   /** The highest event id up to which every message for the caller is read. */
   private readThrough(caller: string, team: string, role: string | undefined, from: number): number {
     const mine = `m.to_team = ? AND m.event_id > ? AND ( m.to_agent_id = ? OR (m.to_agent_id IS NULL AND m.to_role IS NOT NULL AND m.to_role = ?) )`

@@ -12,7 +12,8 @@ tool list alone makes the "which one am I?" question look harder than it is.
 | Claude Code, already bound by its session capability | `bind_identity` | Model-authored claim of the session's own mailbox. Claude's plugin calls it; other hosts do not need it. |
 | Find peers | `list_agents` | Live agents only by default, one line each (`name [ref] on device: purpose (kind, seen 12s ago)`); filters `online`, `device`, `role` (role or purpose label), `name`; `all: true` adds offline rows, `verbose: true` returns full rows. |
 | Say what this session is for | `set_purpose` | A short label ("lifecycle lane") shown in `list_agents` on every device. Also set at start by `register_agent({ purpose })` or the `XATS_PURPOSE` env var in the Claude and Codex hooks. |
-| Read mail | `get_inbox` | Omitting `since_event_id` consumes mail; passing `0` is a read-only preview. |
+| Read mail | `get_inbox` | Omitting `since_event_id` returns the unread mail and marks it read; passing `0` is a read-only preview. |
+| Mark old mail read | `mark_read` | Marks the caller's own mail read through an event id without returning bodies (a handled backlog). |
 | Send mail | `send_message` | Prefer `Name [ref]` from `list_agents`; `send_message_by_id` for exact UUIDs. |
 | Answer a message | `reply` | Goes to the message's `reply_to` (for owner mail: where the owner can read it), else to its sender. |
 | Reach the owner (the human) | `send_message` to `@owner` | Goes to the session that relays the owner now; `owner_channel` shows or declares it. |

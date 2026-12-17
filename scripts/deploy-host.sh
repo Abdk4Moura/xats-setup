@@ -76,7 +76,7 @@ chmod 700 "$BK/revert.sh"
 # reverted, and no later deploy on this host. A stale watchdog from a deploy
 # that was reverted by hand once restored an old database over a newer deploy.
 detach() { if command -v setsid >/dev/null 2>&1; then setsid "$@"; else nohup "$@"; fi; }
-detach bash -c "w=0; while [ ! -f '$BK/INSTALLED' ] && [ \$w -lt 600 ]; do sleep 1; w=\$((w+1)); done; sleep $REVERT_AFTER; [ -f '$BK/CONFIRMED' ] && exit 0; [ -f '$BK/REVERTED' ] && exit 0; latest=\$(ls -d '$X'/backups/deploy-[0-9]*Z-* | sort | tail -1); [ \"\$latest\" = '$BK' ] || exit 0; '$BK/revert.sh'" >/dev/null 2>&1 < /dev/null &
+detach bash -c "w=0; while [ ! -f '$BK/INSTALLED' ] && [ \$w -lt 600 ]; do [ -d '$BK' ] || exit 0; sleep 1; w=\$((w+1)); done; sleep $REVERT_AFTER; [ -d '$BK' ] || exit 0; [ -f '$BK/CONFIRMED' ] && exit 0; [ -f '$BK/REVERTED' ] && exit 0; latest=\$(ls -d '$X'/backups/deploy-[0-9]*Z-* | sort | tail -1); [ \"\$latest\" = '$BK' ] || exit 0; '$BK/revert.sh'" >/dev/null 2>&1 < /dev/null &
 trap 'echo "deploy step failed; reverting now"; "$BK/revert.sh"' ERR
 
 # --- install ---

@@ -246,3 +246,43 @@ test('tasks, read receipts, activity and typed fields', { timeout: 120_000 }, as
     assert.equal(tasks.tasks[0].state, 'done');
   });
 });
+
+// A session whose old mail was handled long ago (delivered natively before the
+// read rule recorded it) marks it read without pulling hundreds of bodies into
+// its context. Only its own mailbox changes.
+test('mark_read marks the caller own mail read through an event id, returns no bodies, and touches nobody else', { timeout: 120_000 }, async (t) => {
+  if (!fs.existsSync(daemonEntry)) return t.skip(`bundled daemon missing: ${daemonEntry}`);
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'xats-mark-read-'));
+  const port = await freePort();
+  const base = `http://127.0.0.1:${port}`;
+  const closers = [];
+  t.after(async () => {
+    for (const close of closers.reverse()) { try { await close(); } catch { /* best effort */ } }
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+  const daemon = await startDaemon(dir, port);
+  closers.push(() => daemon.close());
+  const lead = await agent(base, 'lead');
+  closers.push(() => lead.close());
+  const other = await agent(base, 'other');
+  closers.push(() => other.close());
+  const lane = await agent(base, 'lane');
+  closers.push(() => lane.close());
+  const sent = [];
+  for (const body of ['old 1', 'old 2', 'old 3']) sent.push(await lane.call('send_message', { to_agent_name: 'lead', body, need_reply: false, auto_poke: false }));
+  await lane.call('send_message', { to_agent_name: 'other', body: 'for other', need_reply: false, auto_poke: false });
+  const fresh = await lane.call('send_message', { to_agent_name: 'lead', body: 'new', need_reply: false, auto_poke: false });
+
+  const marked = await lead.call('mark_read', { through_event_id: sent[2].event_id });
+  assert.equal(marked.marked, 3);
+  assert.equal(JSON.stringify(marked).includes('old 1'), false, 'no bodies come back');
+  assert.ok(marked.cursor >= sent[2].event_id && marked.cursor < fresh.event_id, JSON.stringify(marked));
+  const inbox = await lead.call('get_inbox');
+  assert.deepEqual(inbox.messages.map((m) => m.body), ['new'], 'only mail after the mark is unread');
+  const others = await other.call('get_inbox');
+  assert.deepEqual(others.messages.map((m) => m.body), ['for other'], 'another mailbox is untouched');
+  const again = await lead.call('mark_read', { through_event_id: sent[2].event_id });
+  assert.equal(again.marked, 0, 'idempotent');
+  const invalid = await lead.call('mark_read', { through_event_id: 0 });
+  assert.equal(invalid.marked, 0);
+});
