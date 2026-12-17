@@ -30,6 +30,7 @@ test('opencode plugin reports busy, idle and tool calls', async (t) => {
   fs.writeFileSync(built, out.outputFiles[0].text);
 
   const activity = [];
+  let activitySeen = 0;
   let registrations = 0;
   const server = http.createServer((req, res) => {
     let raw = '';
@@ -38,7 +39,12 @@ test('opencode plugin reports busy, idle and tool calls', async (t) => {
       const body = raw ? JSON.parse(raw) : {};
       res.writeHead(200, { 'content-type': 'application/json' });
       if (req.url === '/api/register') { registrations += 1; return res.end(JSON.stringify({ agent_id: `agent-${registrations}`, name: body.name })); }
-      if (req.url === '/api/activity') { activity.push(body); return res.end('{"ok":true}'); }
+      if (req.url === '/api/activity') {
+        // The first report is handled slowly, as a loaded daemon would. Reports
+        // must still be applied in the order they were made.
+        const apply = () => { activity.push(body); res.end('{"ok":true}'); };
+        return activitySeen++ === 0 ? setTimeout(apply, 300) : apply();
+      }
       res.end('{"ok":true}');
     });
   });
@@ -89,6 +95,7 @@ test('opencode v2 plugin maps the 2.x event feed to busy, tool and idle', async 
   fs.writeFileSync(built, out.outputFiles[0].text);
 
   const activity = [];
+  let activitySeen = 0;
   let registrations = 0;
   const server = http.createServer((req, res) => {
     let raw = '';
@@ -97,7 +104,12 @@ test('opencode v2 plugin maps the 2.x event feed to busy, tool and idle', async 
       const body = raw ? JSON.parse(raw) : {};
       res.writeHead(200, { 'content-type': 'application/json' });
       if (req.url === '/api/register') { registrations += 1; return res.end(JSON.stringify({ agent_id: `v2-agent-${registrations}`, name: body.name })); }
-      if (req.url === '/api/activity') { activity.push(body); return res.end('{"ok":true}'); }
+      if (req.url === '/api/activity') {
+        // The first report is handled slowly, as a loaded daemon would. Reports
+        // must still be applied in the order they were made.
+        const apply = () => { activity.push(body); res.end('{"ok":true}'); };
+        return activitySeen++ === 0 ? setTimeout(apply, 300) : apply();
+      }
       if (req.url.startsWith('/api/agents')) return res.end('{"agents":[]}');
       res.end('{"ok":true}');
     });

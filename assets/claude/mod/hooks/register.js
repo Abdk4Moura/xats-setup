@@ -1299,6 +1299,7 @@ const ACTIVITY_TOOL_MIN_MS = 2000;
 let activityState = null;
 let activityToolPostedAt = 0;
 let activityPosts = 0;
+let activityChain = Promise.resolve();
 
 async function postActivity($, body) {
   if (!agentId) return false;
@@ -1331,7 +1332,9 @@ function activityReport(state, tool, now) {
 function noteActivity($, state, tool) {
   if (!agentId) return null;
   const body = activityReport(state, tool, Date.now());
-  if (body) void postActivity($, body);
+  // In order, one at a time: an "idle" fired right after a "busy" must not
+  // reach the daemon first and leave a finished turn shown as busy.
+  if (body) activityChain = activityChain.then(() => postActivity($, body));
   return body;
 }
 
@@ -1722,6 +1725,7 @@ export const __internals = {
     activityState = null;
     activityToolPostedAt = 0;
     activityPosts = 0;
+    activityChain = Promise.resolve();
     turnRunning = false;
     idleSince = Date.now();
     idleWaking = false;

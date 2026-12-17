@@ -73,3 +73,28 @@ test('activity hooks are registered and a host without the events still loads th
   }
   assert.doesNotThrow(() => register(strict, {}))
 })
+
+test('activity: reports reach the daemon in the order they were made, even when one is slow', async () => {
+  __internals.reset()
+  __internals.setAgent('agent-1')
+  const applied = []
+  let calls = 0
+  const $ = {
+    clock: { after: () => {}, every: () => {} },
+    env: { get: async (name) => name === 'XATS_BASE' ? 'http://127.0.0.1:9100' : undefined },
+    http: {
+      // The daemon handles the first report slowly; it applies each one when
+      // it is handled. Fired concurrently, "idle" would be applied before "busy".
+      fetch: async (url, init) => {
+        const body = JSON.parse(init.body)
+        if (calls++ === 0) await new Promise((resolve) => setTimeout(resolve, 100))
+        applied.push(body.state ?? `tool:${body.tool}`)
+        return { status: 200, ok: true, headers: {}, text: '{"ok":true}' }
+      },
+    },
+  }
+  await __internals.onTurnStartActivity($, { text: 'go', turnId: 't1' }, next)
+  await __internals.onTurnCompleteActivity($, { turnId: 't1' }, next)
+  for (let i = 0; i < 50 && applied.length < 2; i += 1) await new Promise((resolve) => setTimeout(resolve, 10))
+  assert.deepEqual(applied, ['busy', 'idle'])
+})

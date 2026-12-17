@@ -64,14 +64,18 @@ function activityFromEvent(type: string, props: any): "busy" | "idle" | null {
   }
   return null
 }
+// Reports go out one at a time, in order. Fired concurrently, a quick "idle"
+// could reach the daemon before the "busy" sent just before it, leaving a
+// finished session shown as busy.
+let activityChain: Promise<unknown> = Promise.resolve()
 function postActivity(base: string, agentId: string | null, body: { state?: "busy" | "idle"; tool?: string }): void {
   if (!agentId || (!body.state && !body.tool)) return
-  void fetch(`${base}/api/activity`, {
+  activityChain = activityChain.then(() => fetch(`${base}/api/activity`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ agent_id: agentId, source: "opencode-plugin", ...body }),
     signal: AbortSignal.timeout(1_000),
-  }).catch(() => {})
+  })).catch(() => {})
 }
 
 // Agent kind detection: env primary, runtime fallback, fail-loud default.
