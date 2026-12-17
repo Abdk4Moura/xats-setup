@@ -259,6 +259,15 @@ function migrateAgentsBindingLostColumn(db: Database.Database): void {
   }
 }
 
+// W2: a free-text purpose label per identity ("lifecycle lane"), shown in
+// list_agents and carried to peer shadows. Additive; NULL means unset.
+function migrateAgentsPurposeColumn(db: Database.Database): void {
+  const cols = new Set(
+    (db.prepare('PRAGMA table_info(agents)').all() as { name: string }[]).map((c) => c.name),
+  )
+  if (!cols.has('purpose')) db.exec('ALTER TABLE agents ADD COLUMN purpose TEXT')
+}
+
 function dropLegacyTaskContractTables(db: Database.Database): void {
   db.exec(`DROP TABLE IF EXISTS tasks`)
   db.exec(`DROP TABLE IF EXISTS contracts`)
@@ -278,6 +287,7 @@ export function applySchema(
   // Schema initialization must never consume mail; actual inbox reads do that.
   migrateClaudeBindCodeColumns(db)
   migrateAgentsBindingLostColumn(db)
+  migrateAgentsPurposeColumn(db)
   initLocalDeliverySchema(db)
   if (opts.localDevice !== undefined) relabelLocalDevice(db, opts.localDevice, opts.unrecordedPriorDevice)
   mergeSplitIdentities(db)

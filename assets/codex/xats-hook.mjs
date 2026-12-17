@@ -115,6 +115,9 @@ async function start() {
     session_key: id.sessionKey ?? undefined,
     name_mode: id.mode,
   };
+  // What this session is for ("lifecycle lane"), shown to other agents and
+  // carried to other devices. Unset keeps the label the identity already has.
+  if (process.env.XATS_PURPOSE !== undefined) body.purpose = process.env.XATS_PURPOSE;
   const res = await post('/api/register', body);
   if (res.error) return; // daemon unreachable — never break the session
   const agentId = res.data?.agent_id;
