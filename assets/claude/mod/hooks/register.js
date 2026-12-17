@@ -1498,9 +1498,10 @@ export function register(on, options) {
   on("tool.call", { tool: "ListAgents" }, listNativePeers).catch(($, e, next) => next(e));
   // Activity is a hint for other agents; a host without one of these events
   // must still load the mod for mail.
-  for (const [event, hook] of [["tool.call", onToolActivity], ["turn.start", onTurnStartActivity], ["turn.complete", onTurnCompleteActivity]]) {
-    try { on(event, hook).catch(($, e, next) => next(e)); } catch { /* older host */ }
-  }
+  // The validator reads event names at the call site, so each is a literal.
+  try { on("tool.call", onToolActivity).catch(($, e, next) => next(e)); } catch { /* older host */ }
+  try { on("turn.start", onTurnStartActivity).catch(($, e, next) => next(e)); } catch { /* older host */ }
+  try { on("turn.complete", onTurnCompleteActivity).catch(($, e, next) => next(e)); } catch { /* older host */ }
   on("command.run", { command: ["list-agents", "peers"] }, listNativePeerCommand).catch(($, e, next) => next(e));
   on("session.receive", observeNativeReceive).catch(($, e, next) => next(e));
   on("session.send", routeNativeSend).catch(($, e, next) => {
