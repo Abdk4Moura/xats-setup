@@ -5,6 +5,15 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
+// Tests that create Linux network namespaces. They need root, so on Linux CI
+// runs them in a second pass under sudo (--root-log). macOS and Windows have
+// no network namespaces at all.
+export const NAMESPACE_TESTS = new Set([
+  'routed invite E2E: isolated peer subnets pair and federate through a router namespace',
+  'routed E2E teardown: a run interrupted by SIGKILL leaves no namespace, process, link or scratch dir',
+  'routed E2E teardown: a run interrupted by SIGTERM leaves no namespace, process, link or scratch dir',
+]);
+
 export const criticalTests = [
   'same preferred name from two sessions stays two distinct identities',
   'every REST endpoint the adapters rely on exists and answers',
@@ -20,7 +29,18 @@ export const criticalTests = [
   'a relay cannot upgrade a message to owner: unsigned stays unverified, re-aimed, altered or replayed signatures are refused',
 ];
 
-export function assertCoverage(log, { files, platform = process.platform }) {
+const escape = (name) => name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+// On Linux a namespace test skipped in the main (unprivileged) run counts only
+// if the root pass ran it and it passed there.
+function ranAsRoot(rootLog, name) {
+  if (!rootLog) return false;
+  const failures = [...rootLog.matchAll(/^# fail (\d+)\s*$/gm)].map(match => Number(match[1]));
+  if (!failures.length || failures.some(count => count !== 0)) return false;
+  return new RegExp(`^ok \\d+ - ${escape(name)}\\s*$`, 'm').test(rootLog);
+}
+
+export function assertCoverage(log, { files, platform = process.platform, rootLog = null }) {
   const manifest = log.match(/^# xats-test-files: (.+)$/m);
   assert.ok(manifest, 'test runner did not publish its file manifest');
   assert.deepEqual(JSON.parse(manifest[1]), [...files].sort(), 'test-file selection was truncated');
@@ -35,7 +55,7 @@ export function assertCoverage(log, { files, platform = process.platform }) {
     const match = line.match(/^\s*ok \d+ - (.*?)\s+# SKIP(?:\s|$)/);
     if (!match) continue;
     const name = match[1];
-    const namespace = name === 'routed invite E2E: isolated peer subnets pair and federate through a router namespace';
+    const namespace = NAMESPACE_TESTS.has(name) && (platform === 'linux' ? ranAsRoot(rootLog, name) : true);
     const platformOnly = platform !== 'linux' && name === 'custom supervisor rejection happens before daemon or earlier agent files change';
     assert.ok(namespace || platformOnly, `Unexpected skipped test: ${name}`);
     skips.push(name);
@@ -46,8 +66,10 @@ export function assertCoverage(log, { files, platform = process.platform }) {
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const repo = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
   assert.ok(process.argv[2], 'Pass the captured npm test log');
+  const rootAt = process.argv.indexOf('--root-log');
+  const rootLog = rootAt > 0 ? fs.readFileSync(process.argv[rootAt + 1], 'utf8') : null;
   const files = fs.readdirSync(path.join(repo, 'test')).filter(name => name.endsWith('.test.mjs')).sort();
-  const result = assertCoverage(fs.readFileSync(process.argv[2], 'utf8'), { files });
+  const result = assertCoverage(fs.readFileSync(process.argv[2], 'utf8'), { files, rootLog });
   for (const name of result.skips) console.log(`Explicit platform/capability skip: ${name}`);
   console.log(`All ${result.fileCount} test files selected; critical tests ran; no unexpected skips.`);
 }
