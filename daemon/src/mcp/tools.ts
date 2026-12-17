@@ -1237,8 +1237,9 @@ export function registerBusinessTools(
       title: 'Get inbox',
       description: [
         'Return messages addressed to the caller (by agent_id or matching role) within the caller team.',
-        'Default behaviour (since_event_id omitted): the daemon reads the caller\'s server-side cursor (`agents.last_processed_event_id`), returns mail past it, and ADVANCES the cursor to the highest returned event_id in the same transaction. Subsequent default calls return only newer mail.',
-        'Pagination via `limit` advances the cursor only to the last RETURNED event_id; the next default call resumes from there.',
+        'Default behaviour (since_event_id omitted): returns the caller\'s UNREAD mail (mail not returned by an earlier default call and whose body the host did not already deliver into the session), marks what it returns read, and advances the server-side cursor over everything read. Subsequent default calls return only mail still unread.',
+        'Pagination via `limit` returns the oldest unread first; the next default call continues with the rest.',
+        'To mark old mail read without reading the bodies (e.g. a large backlog already handled), use mark_read.',
         'Explicit `since_event_id` (any number, including 0) is read-only inspection: the daemon uses the supplied value as the lower bound and does NOT advance the stored cursor — useful for re-reading history or debugging without disturbing live read position.',
         'REPLY GUIDANCE: every returned message carries `from_agent_id`, `from_name`, and `from_device` for the sender. When replying via `send_message`, construct `to_agent_name` as `from_name + ":" + from_device` whenever `from_device !== <your own device>` so the reply is exact even when the bare name is held on several devices. `send_message_by_id({to_agent_id: from_agent_id, ...})` always works regardless of device and is the safe fallback when device is unknown.',
         'Retention: messages older than 30 days are deleted by the cleanup routine regardless of read state. An offline identity is pruned after its retention horizon (3 days for one-off sessions, 30 for resumable Claude sessions) unless it still holds unread mail, which keeps it until that mail ages out.'
@@ -1252,6 +1253,27 @@ export function registerBusinessTools(
       const who = requireAgent()
       if (typeof who !== 'string') return toText(who)
       return run(() => inboxSvc.get({ caller: who, ...args }))
+    }
+  )
+
+  // mark_read
+  server.registerTool(
+    'mark_read',
+    {
+      title: 'Mark read',
+      description: [
+        'Mark the caller\'s OWN mail read through `through_event_id` (inclusive) without returning any bodies.',
+        'For a backlog the session already handled another way; reading it with get_inbox would flood the context.',
+        'Only the caller\'s mailbox changes. Returns how many messages were marked and the new cursor.'
+      ].join(' '),
+      inputSchema: {
+        through_event_id: z.number().int().min(0)
+      }
+    },
+    async (args: { through_event_id: number }) => {
+      const who = requireAgent()
+      if (typeof who !== 'string') return toText(who)
+      return run(() => inboxSvc.markRead({ caller: who, through_event_id: args.through_event_id }))
     }
   )
 
