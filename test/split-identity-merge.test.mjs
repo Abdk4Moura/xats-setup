@@ -69,6 +69,13 @@ test('split Claude mailboxes are merged at start: mail, history and the old name
   msg.run('to-split-read', 2, 'default', 'default', 'sender', 'split', 'split read', now);
   msg.run('to-split-unread', 3, 'default', 'default', 'sender', 'split', 'split unread', now);
   msg.run('from-split', 4, 'default', 'default', 'split', 'sender', 'sent by split', now);
+  // Coordination state of the split: a read receipt, activity, a task it owns and one it is assigned.
+  db.prepare('INSERT INTO message_reads(message_id,agent_id,read_at) VALUES (?,?,?)').run('to-split-read', 'split', now);
+  db.prepare(`INSERT INTO agent_activity(agent_id,state,source,updated_at) VALUES ('split','busy','test',?)`).run(now);
+  const task = db.prepare('INSERT INTO xats_tasks(task_id,team,title,owner_agent_id,assignee_agent_id,state,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?)');
+  task.run('t_00000000000a', 'default', 'owned', 'split', 'sender', 'open', now, now);
+  task.run('t_00000000000b', 'default', 'assigned', 'sender', 'split', 'working', now, now);
+  db.prepare(`INSERT INTO xats_task_events(task_id,actor_agent_id,at,change) VALUES ('t_00000000000b','split',?,'{}')`).run(now);
 
   applySchema(db);
   const ids = db.prepare('SELECT agent_id FROM agents ORDER BY agent_id').all().map((r) => r.agent_id);
@@ -77,6 +84,11 @@ test('split Claude mailboxes are merged at start: mail, history and the old name
   assert.ok(ids.includes('live-split'), 'a live -2 is left alone');
   assert.equal(db.prepare('SELECT to_agent_id t FROM messages WHERE id=?').get('to-split-unread').t, 'orig');
   assert.equal(db.prepare('SELECT from_agent_id f FROM messages WHERE id=?').get('from-split').f, 'orig');
+  assert.equal(db.prepare('SELECT agent_id a FROM message_reads WHERE message_id=?').get('to-split-read').a, 'orig', 'a read stays a read');
+  assert.equal(db.prepare(`SELECT COUNT(*) c FROM agent_activity WHERE agent_id='split'`).get().c, 0);
+  assert.equal(db.prepare('SELECT owner_agent_id o FROM xats_tasks WHERE task_id=?').get('t_00000000000a').o, 'orig');
+  assert.equal(db.prepare('SELECT assignee_agent_id a FROM xats_tasks WHERE task_id=?').get('t_00000000000b').a, 'orig');
+  assert.equal(db.prepare('SELECT actor_agent_id a FROM xats_task_events WHERE task_id=?').get('t_00000000000b').a, 'orig');
   const inbox = new GetInboxService(db, new AgentsRepo(db)).get({ caller: 'orig' });
   assert.ok(inbox.messages.some((m) => m.id === 'to-split-unread'), 'unread mail of the split stays unread');
   // The old name still reaches the merged identity.
