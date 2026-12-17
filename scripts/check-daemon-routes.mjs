@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 const repo = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
-const expected = ['/api/agents', '/api/agents/all', '/api/arrivals/wait', '/api/bind-code', '/api/owner-channel', '/api/cursor', '/api/deregister', '/api/heartbeat', '/api/inbox',
+const expected = ['/api/activity', '/api/messages/peer-read', '/api/messages/read-status', '/api/agents', '/api/agents/all', '/api/arrivals/wait', '/api/bind-code', '/api/owner-channel', '/api/cursor', '/api/deregister', '/api/heartbeat', '/api/inbox',
   '/api/local-delivery/ack', '/api/local-delivery/renew', '/api/local-delivery/wait',
   '/api/register', '/api/send', '/api/whoami'].sort();
 const routes = text => [...new Set([...text.matchAll(/["'](\/api\/[a-z_/-]+)["']/g)].map(match => match[1]))].sort();

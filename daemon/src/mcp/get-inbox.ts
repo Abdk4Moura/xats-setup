@@ -3,6 +3,8 @@ import type { AgentsRepo } from '../storage/agents-repo.js'
 import { LocalDeliveryStore } from '../storage/local-delivery.js'
 import { localArrivalHub } from '../daemon/local-arrival.js'
 import { authorityLabel } from '../daemon/owner.js'
+import { deserializeFields, type MessageFields } from '../lib/message-fields.js'
+import { recordReads } from '../storage/coordination.js'
 
 export interface InboxMessage {
   id: string
@@ -27,6 +29,7 @@ export interface InboxMessage {
   owner_envelope: string | null
   /** What this message's authority is, in words: null for ordinary mail. */
   authority: string | null
+  fields: MessageFields | null
 }
 
 export interface InboxResult {
@@ -58,7 +61,7 @@ export class GetInboxService {
     const tx = this.db.transaction(() => {
       const rows = this.db.prepare(
         `SELECT m.id, m.event_id, m.from_team, m.to_team, m.from_agent_id, m.to_agent_id, m.to_role, m.subject, m.body, m.need_reply, m.sent_at,
-                m.reply_to, m.relayed_for, m.owner_status, m.owner_reason, m.owner_envelope,
+                m.reply_to, m.relayed_for, m.owner_status, m.owner_reason, m.owner_envelope, m.fields,
                 a.role as from_role,
                 a.name as from_name,
                 a.device as from_device
@@ -70,13 +73,14 @@ export class GetInboxService {
           ORDER BY m.event_id ASC
           LIMIT ?`
       ).all(callerTeam, effectiveSince, args.caller, callerRole ?? '__none__', limit + 1) as Array<
-        Omit<InboxMessage, 'need_reply' | 'authority'> & { need_reply: number }
+        Omit<InboxMessage, 'need_reply' | 'authority' | 'fields'> & { need_reply: number; fields: string | null }
       >
       const has_more = rows.length > limit
       const trimmed = (has_more ? rows.slice(0, limit) : rows).map(row => ({
         ...row,
         need_reply: row.need_reply === 1,
         authority: authorityLabel(row),
+        fields: deserializeFields(row.fields),
       }))
       const last_event_id = trimmed.length > 0 ? trimmed[trimmed.length - 1].event_id : effectiveSince
       if (implicit && last_event_id > storedCursor) {
@@ -87,6 +91,10 @@ export class GetInboxService {
         ).run(last_event_id, args.caller, last_event_id)
       }
       if (implicit) new LocalDeliveryStore(this.db).consumeThrough(args.caller, last_event_id)
+      // The read receipt is this implicit read and nothing else: an explicit
+      // since_event_id is inspection (the peer bridge reads mirrors that way)
+      // and never tells a sender its message was read.
+      if (implicit) recordReads(this.db, args.caller, trimmed.map(m => m.id))
       return { messages: trimmed, has_more, last_event_id }
     })
     const result = tx()

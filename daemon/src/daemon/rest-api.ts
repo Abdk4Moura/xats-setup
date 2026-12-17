@@ -19,6 +19,7 @@ import { localArrivalHub } from './local-arrival.js'
 import { mountLocalDeliveryApi } from './local-delivery-api.js'
 import { normalizePurpose } from '../lib/purpose.js'
 import { readOwnerChannel } from './owner.js'
+import { readStatus, recordActivity, recordPeerRead } from '../storage/coordination.js'
 
 // Loopback-only, sessionless REST lifeboat. It reuses the SAME service layer as
 // the MCP tools (SendMessageService / GetInboxService / listAgentsForTeam) and
@@ -65,6 +66,8 @@ const sendBodySchema = z.object({
   auto_poke: z.boolean().optional(),
   relay_owner: z.boolean().optional(),
   owner_envelope: z.string().min(1).max(4096).optional(),
+  // Validated against the typed field set inside SendMessageService.send.
+  fields: z.record(z.string(), z.unknown()).optional(),
 }).strict()
 
 type SendBody = z.infer<typeof sendBodySchema>
@@ -127,6 +130,7 @@ async function handleSend(ctx: RestCtx, req: FastifyRequest, reply: FastifyReply
     auto_poke: data.auto_poke,
     relay_owner: data.relay_owner,
     owner_envelope: data.owner_envelope,
+    fields: data.fields,
     ...recipientFields(data.to),
   }
   const result = await wrapStorage(() => ctx.sendSvc.send(input))
@@ -238,6 +242,27 @@ const heartbeatBodySchema = z.object({
 const bindCodeBodySchema = z.object({
   agent_id: z.string().min(1),
   bind_token: z.string().regex(/^[0-9a-f]{64}$/),
+// What a runtime hook (the Claude mod, the agy hook, the opencode plugin) or the
+// peer bridge reports about an agent. A tool name without a state records a
+// tool call and leaves busy/idle as last reported.
+const activityBodySchema = z.object({
+  agent_id: z.string().min(1),
+  state: z.enum(['busy', 'idle']).optional(),
+  tool: z.string().min(1).max(128).optional(),
+  source: z.string().min(1).max(32),
+  // A peer bridge relays the times the agent's own daemon recorded.
+  state_at: z.string().datetime().optional(),
+  tool_at: z.string().datetime().optional(),
+}).strict()
+
+const readStatusBodySchema = z.object({
+  message_ids: z.array(z.string().min(1)).max(500),
+}).strict()
+
+const peerReadBodySchema = z.object({
+  message_id: z.string().min(1),
+  read_at: z.string().min(1),
+  reader_ids: z.array(z.string().min(1)).max(4000),
 }).strict()
 
 const identityQuerySchema = z.object({
@@ -501,4 +526,29 @@ export function mountRestApi(
   app.post('/api/whoami', (req, reply) => handleWhoami(ctx, req, reply))
   app.post('/api/bind-code', (req, reply) => handleBindCode(ctx, req, reply))
   app.get('/api/owner-channel', (_req, reply) => reply.send({ owner_channel: readOwnerChannel(ctx.db) }))
+  app.post('/api/activity', async (req, reply) => {
+    const parsed = activityBodySchema.safeParse(req.body)
+    if (!parsed.success) return reply.code(400).send({ error: 'invalid_request', detail: parsed.error.issues.map(i => i.message).join('; ') })
+    const { agent_id, state, tool, source, state_at, tool_at } = parsed.data
+    if (!ctx.agents.getById(agent_id)) return reply.code(404).send({ error: 'unknown_agent' })
+    if (!state && !tool) return reply.code(400).send({ error: 'invalid_request', detail: 'state or tool is required' })
+    recordActivity(ctx.db, agent_id, { state, tool, source, state_at, tool_at })
+    return reply.send({ ok: true })
+  })
+  // For the peer bridge: which of the messages it delivered here have been read
+  // by their recipient, so it can tell the sending peer.
+  app.post('/api/messages/read-status', async (req, reply) => {
+    const parsed = readStatusBodySchema.safeParse(req.body)
+    if (!parsed.success) return reply.code(400).send({ error: 'invalid_request' })
+    return reply.send({ reads: readStatus(ctx.db, parsed.data.message_ids) })
+  })
+  // For the peer bridge: a peer reports its agent read a message sent here to
+  // that agent's mirror. reader_ids are the mirrors of that peer's agents.
+  app.post('/api/messages/peer-read', async (req, reply) => {
+    const parsed = peerReadBodySchema.safeParse(req.body)
+    if (!parsed.success) return reply.code(400).send({ error: 'invalid_request' })
+    const result = recordPeerRead(ctx.db, parsed.data)
+    if ('error' in result) return reply.code(result.error === 'unknown_message' ? 404 : 400).send(result)
+    return reply.send(result)
+  })
 }

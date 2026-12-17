@@ -236,6 +236,17 @@ async function announce({ settings, name, conversationId, home, update = {}, del
   }
 }
 
+// Busy/idle for the daemon's activity view (list_agents, send results). A hint:
+// a daemon without /api/activity, or a slow one, never costs the hook its mail.
+async function reportActivity(settings, home, name, state) {
+  try {
+    const agentId = readState(stateFiles(home, name).file).agent_id
+    if (!agentId) return
+    await api(settings.baseUrl, '/api/activity', { method: 'POST', timeoutMs: 500,
+      body: { agent_id: agentId, state, source: 'agy-hook' } })
+  } catch { /* best effort */ }
+}
+
 // ---- hook entry ------------------------------------------------------------
 
 export async function runHook({ event, input, configFile, env = process.env, home = os.homedir(), emit }) {
@@ -255,6 +266,7 @@ export async function runHook({ event, input, configFile, env = process.env, hom
     await announce({ ...context, update: { busy: true, busy_at: Date.now() }, quiet: woken,
       deliver: text => emit({ injectSteps: [settings.notice === 'user' ? { userMessage: text }
         : { systemMessage: { systemMessage: text, metadata: { source: 'xats' } } }] }) })
+    await reportActivity(settings, home, name, 'busy')
     return
   }
   if (event === 'Stop') {
@@ -267,6 +279,7 @@ export async function runHook({ event, input, configFile, env = process.env, hom
       const release = acquire(files)
       if (release) { try { writeState(files.file, { ...readState(files.file), busy: true, busy_at: Date.now() }) } finally { release() } }
     }
+    await reportActivity(settings, home, name, continued ? 'busy' : 'idle')
   }
 }
 

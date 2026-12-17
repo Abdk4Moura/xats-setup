@@ -1,6 +1,7 @@
 import type Database from 'better-sqlite3'
 import { mergeSplitIdentities } from './merge-split-identities.js'
 import { initLocalDeliverySchema } from './local-delivery.js'
+import { initCoordinationSchema } from './coordination-schema.js'
 
 const DDL = [
   `CREATE TABLE IF NOT EXISTS events (
@@ -289,6 +290,7 @@ export function applySchema(
   migrateAgentsBindingLostColumn(db)
   migrateAgentsPurposeColumn(db)
   initLocalDeliverySchema(db)
+  initCoordinationSchema(db)
   if (opts.localDevice !== undefined) relabelLocalDevice(db, opts.localDevice, opts.unrecordedPriorDevice)
   mergeSplitIdentities(db)
   migrateOwnerChannel(db)

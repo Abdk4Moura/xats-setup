@@ -1291,6 +1291,66 @@ async function localTick($) {
   }
 }
 
+// Activity the daemon shows on list_agents, send results and delivery status:
+// busy from a turn's start until it completes, idle after, and the last tool
+// call. Main loop only; a subagent's tools are the session's work too, so they
+// count as tool calls but never flip the session idle.
+const ACTIVITY_TOOL_MIN_MS = 2000;
+let activityState = null;
+let activityToolPostedAt = 0;
+let activityPosts = 0;
+
+async function postActivity($, body) {
+  if (!agentId) return false;
+  try {
+    const base = await baseUrl($);
+    const res = await $.http.fetch(`${base}/api/activity`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ agent_id: agentId, source: "claude-mod", ...body }),
+    });
+    activityPosts += 1;
+    return Boolean(res && (res.ok || (res.status >= 200 && res.status < 300)));
+  } catch {
+    return false;
+  }
+}
+
+/** One decision for when a report goes out: on a state change, or a tool call
+ * at most every ACTIVITY_TOOL_MIN_MS. Returns the body it would post, or null. */
+function activityReport(state, tool, now) {
+  const body = {};
+  if (state && state !== activityState) body.state = state;
+  if (tool && (body.state || now - activityToolPostedAt >= ACTIVITY_TOOL_MIN_MS)) body.tool = tool;
+  if (!body.state && !body.tool) return null;
+  if (body.state) activityState = body.state;
+  if (body.tool) activityToolPostedAt = now;
+  return body;
+}
+
+function noteActivity($, state, tool) {
+  if (!agentId) return null;
+  const body = activityReport(state, tool, Date.now());
+  if (body) void postActivity($, body);
+  return body;
+}
+
+async function onToolActivity($, e, next) {
+  noteActivity($, e.agentId ? null : "busy", typeof e.tool === "string" ? e.tool : null);
+  return next(e);
+}
+
+async function onTurnStartActivity($, e, next) {
+  if (!e.agentId) noteActivity($, "busy", null);
+  return next(e);
+}
+
+async function onTurnCompleteActivity($, e, next) {
+  const result = await next(e);
+  if (!e.agentId) noteActivity($, "idle", null);
+  return result;
+}
+
 /** Band text: identity while idle, unread counts when there is mail. */
 function bandText() {
   if (!agentName) return null;
@@ -1354,6 +1414,11 @@ export function register(on, options) {
     return next(e);
   });
   on("tool.call", { tool: "ListAgents" }, listNativePeers).catch(($, e, next) => next(e));
+  // Activity is a hint for other agents; a host without one of these events
+  // must still load the mod for mail.
+  for (const [event, hook] of [["tool.call", onToolActivity], ["turn.start", onTurnStartActivity], ["turn.complete", onTurnCompleteActivity]]) {
+    try { on(event, hook).catch(($, e, next) => next(e)); } catch { /* older host */ }
+  }
   on("command.run", { command: ["list-agents", "peers"] }, listNativePeerCommand).catch(($, e, next) => next(e));
   on("session.receive", observeNativeReceive).catch(($, e, next) => next(e));
   on("session.send", routeNativeSend).catch(($, e, next) => {
@@ -1522,6 +1587,14 @@ export function register(on, options) {
  */
 export const __internals = {
   poll,
+  activityReport,
+  onToolActivity,
+  onTurnStartActivity,
+  onTurnCompleteActivity,
+  setAgent(id) {
+    agentId = id;
+  },
+  activityPosts: () => activityPosts,
   classifySubmitResult,
   processLocalHint,
   flushNativeReceipts,
@@ -1559,6 +1632,9 @@ export const __internals = {
   },
   reset() {
     __nativeInternals.reset();
+    activityState = null;
+    activityToolPostedAt = 0;
+    activityPosts = 0;
     nativeReceipts = [];
     nativeFlushPromise = null;
     localWaiting = false;

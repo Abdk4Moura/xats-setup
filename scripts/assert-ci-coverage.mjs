@@ -27,6 +27,8 @@ export const criticalTests = [
   'a selected native owner that dies cannot fall back to another submission path',
   'forged owner signatures are refused and never reach a mailbox',
   'a relay cannot upgrade a message to owner: unsigned stays unverified, re-aimed, altered or replayed signatures are refused',
+  'tasks, read receipts, activity and typed fields',
+  'peer federation carries read receipts, activity, typed fields and task reports',
 ];
 
 const escape = (name) => name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');

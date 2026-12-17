@@ -2,6 +2,7 @@ import type Database from 'better-sqlite3'
 import { AgentsRepo, REACHABLE_MS_DEFAULT } from '../storage/agents-repo.js'
 import { toPublicAgentRow, type PublicAgentListRow } from './agent-public-row.js'
 import { assignAgentRefs } from '../storage/agent-ref.js'
+import { activityMap } from '../storage/coordination.js'
 
 // Shared team-scoped agent listing used by BOTH the list_agents MCP tool and the
 // GET /api/agents REST route. Kept as a single helper so the two stay in lockstep
@@ -20,8 +21,12 @@ export function listAgentsForTeam(
   // Refs are assigned per team roster, so they stay stable and collision-free
   // for every address the roster advertises.
   const refs = assignAgentRefs(rows.map((row) => row.agent_id))
+  const activity = activityMap(db)
   return {
-    agents: rows.map((row) => toPublicAgentRow(row, refs.get(row.agent_id) ?? '')),
+    agents: rows.map((row) => ({
+      ...toPublicAgentRow(row, refs.get(row.agent_id) ?? ''),
+      activity: activity.get(row.agent_id) ?? null,
+    })),
   }
 }
 
@@ -110,7 +115,12 @@ export function compactAgentLine(
   const presence = row.online
     ? `seen ${ago(row.last_seen_at, now)} ago`
     : `offline ${ago(row.offline_since ?? row.last_seen_at, now)}`
-  return `${row.address} on ${row.device}: ${label || '(no purpose)'} (${kind}, ${presence})`
+  // What its runtime last reported: `busy, Bash 12s ago` or `idle, Edit 4m ago`.
+  const act = row.activity
+  const doing = act
+    ? `, ${act.state ?? 'state unknown'}${act.last_tool ? `, ${act.last_tool} ${ago(act.last_tool_at, now)} ago` : ''}`
+    : ''
+  return `${row.address} on ${row.device}: ${label || '(no purpose)'} (${kind}, ${presence}${doing})`
 }
 
 export function listAgentsView(
@@ -121,8 +131,10 @@ export function listAgentsView(
   const repo = new AgentsRepo(db)
   const rows = repo.list({ team, excludeRoles: ['__channel_proxy__'], ttlMs: REACHABLE_MS_DEFAULT })
   const refs = assignAgentRefs(rows.map((row) => row.agent_id))
+  const activity = activityMap(db)
   const full = rows.map((row) => ({
     ...toPublicAgentRow(row, refs.get(row.agent_id) ?? ''),
+    activity: activity.get(row.agent_id) ?? null,
     offline_since: row.offline_since,
   }))
   const { all, verbose, now, ...filter } = opts

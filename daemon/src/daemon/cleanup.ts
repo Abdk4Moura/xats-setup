@@ -197,6 +197,10 @@ export function runCleanup(
         )`
   )
 
+  // Coordination state (storage/coordination-schema.ts) keeps the mailbox
+  // horizon: receipts and activity go with their message or agent, finished
+  // tasks after the window. Inline, like the rest: this file loads standalone.
+  const hasCoordination = tableExists(db, 'message_reads')
   const hasLocalDelivery = tableExists(db, 'local_delivery_outbox')
   const tx = db.transaction(() => {
     // Delivery audit data has the same hard TTL as its mailbox. Delete child
@@ -223,8 +227,16 @@ export function runCleanup(
       c += Number(deleteAgent.run(agent.agent_id).changes)
     }
     const p = deleteStaleProxies.run(agentCutoff)
+    let k = 0
+    if (hasCoordination) {
+      k += Number(db.prepare('DELETE FROM message_reads WHERE message_id NOT IN (SELECT id FROM messages)').run().changes)
+      k += Number(db.prepare('DELETE FROM agent_activity WHERE agent_id NOT IN (SELECT agent_id FROM agents)').run().changes)
+      const doneTasks = `SELECT task_id FROM xats_tasks WHERE state = 'done' AND updated_at < ?`
+      db.prepare(`DELETE FROM xats_task_events WHERE task_id IN (${doneTasks})`).run(ageCutoff)
+      k += Number(db.prepare(`DELETE FROM xats_tasks WHERE task_id IN (${doneTasks})`).run(ageCutoff).changes)
+    }
     return {
-      deleted: Number(s.changes) + Number(m.changes) + Number(e.changes) + c + Number(p.changes),
+      deleted: k + Number(s.changes) + Number(m.changes) + Number(e.changes) + c + Number(p.changes),
       pruned: plan.remove,
       kept_unread: plan.kept_unread,
     }

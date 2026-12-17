@@ -1,6 +1,7 @@
 import type Database from 'better-sqlite3'
 import type { AutoPokeSkipReason } from './auto-poke-fanout.js'
 import { LocalDeliveryStore, type LocalDeliveryRow } from '../storage/local-delivery.js'
+import { activityFor, readsFor, type PublicActivity, type ReadReceipt } from '../storage/coordination.js'
 
 export type WakeStatus = 'delivered' | 'retrying' | 'skipped' | 'failed'
 export type DeliverySkipReason =
@@ -100,11 +101,19 @@ export class GetDeliveryStatusService {
   constructor(private db: Database.Database) {}
 
   get(args: { caller: string; message_id: string }):
-    | { message_id: string; statuses: DeliveryStatusRow[]; local_delivery?: LocalDeliveryRow[] }
+    | {
+        message_id: string
+        statuses: DeliveryStatusRow[]
+        local_delivery?: LocalDeliveryRow[]
+        /** Each recipient whose own inbox read returned this message, and when. */
+        reads: ReadReceipt[]
+        /** Per addressed recipient: read or not, and what its runtime last reported. */
+        recipients: Array<{ agent_id: string; read_at: string | null; activity: PublicActivity | null }>
+      }
     | { error: 'unknown_message' } {
     const owned = this.db.prepare(
-      `SELECT 1 AS ok FROM messages WHERE id=? AND from_agent_id=? LIMIT 1`
-    ).get(args.message_id, args.caller) as { ok: number } | undefined
+      `SELECT to_agent_id FROM messages WHERE id=? AND from_agent_id=? LIMIT 1`
+    ).get(args.message_id, args.caller) as { to_agent_id: string | null } | undefined
     if (!owned) return { error: 'unknown_message' }
 
     const rows = this.db.prepare(
@@ -116,6 +125,12 @@ export class GetDeliveryStatusService {
     const store = new LocalDeliveryStore(this.db)
     store.expireLeases()
     const local = store.listForMessage(args.message_id).filter(row => row.selected === 1)
-    return { message_id: args.message_id, statuses: rows, ...(local.length ? { local_delivery: local } : {}) }
+    const reads = readsFor(this.db, args.message_id)
+    const readAt = new Map(reads.map(r => [r.agent_id, r.read_at]))
+    const addressed = new Set([...(owned.to_agent_id ? [owned.to_agent_id] : []), ...rows.map(r => r.agent_id), ...reads.map(r => r.agent_id)])
+    const recipients = [...addressed].sort().map(agent_id => ({
+      agent_id, read_at: readAt.get(agent_id) ?? null, activity: activityFor(this.db, agent_id),
+    }))
+    return { message_id: args.message_id, statuses: rows, ...(local.length ? { local_delivery: local } : {}), reads, recipients }
   }
 }
