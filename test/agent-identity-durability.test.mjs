@@ -65,14 +65,16 @@ test('ambiguous names are refused with candidates; refs resolve across devices',
   assert.equal(ambiguous.candidates.length, 2);
   assert.ok(ambiguous.candidates.every(c => /^[0-9a-f]{8}$/.test(c.ref)), 'candidates carry actionable refs');
 
+  // Item 8 (owner, 2026-12-17): the caller's device is not a tie-break. A
+  // silent local pick sent mail to a stale local row while the intended agent
+  // lived on another machine; two holders stay ambiguous wherever the caller is.
   const local = resolveAgentAddress('worker', roster, { localDevice: 'laptop' });
-  assert.equal(local.ok, true, 'a local device is a deterministic tie-break');
-  assert.equal(local.agent_id, 'a1');
+  assert.equal(local.error, 'ambiguous_address', 'no device preference');
 
   const refs = assignAgentRefs(roster.map(r => r.agent_id));
   const byRef = resolveAgentAddress(`worker [${refs.get('a2')}]`, roster, { localDevice: 'laptop' });
   assert.equal(byRef.ok, true);
-  assert.equal(byRef.agent_id, 'a2', 'the ref overrides the local-device preference');
+  assert.equal(byRef.agent_id, 'a2', 'a ref selects exactly one identity on any device');
   assert.equal(byRef.via, 'ref');
   assert.equal(resolveAgentAddress('renamed [abcd]', roster).error, 'ref_not_found');
   assert.equal(resolveAgentAddress('[abcd]', roster).error, 'ref_not_found');

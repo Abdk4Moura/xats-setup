@@ -1,6 +1,7 @@
 import type Database from 'better-sqlite3'
 import { randomUUID } from 'node:crypto'
-import { AgentsRepo, REACHABLE_MS_DEFAULT } from '../storage/agents-repo.js'
+import { AgentsRepo, REACHABLE_MS_DEFAULT, isAgentLive } from '../storage/agents-repo.js'
+import { resolveAlias } from '../storage/merge-split-identities.js'
 import type { EventsOutbox } from '../storage/events-outbox.js'
 import type { AutoPokeSkipReason, FanoutDeps } from './auto-poke-fanout.js'
 import { parseDeliveryRow, type DeliverySpec } from '../lib/delivery-spec.js'
@@ -94,19 +95,28 @@ export class SendMessageService {
   private resolveAddress(raw: string, team: string, localDevice: string): string | SendResult {
     const legacy = parseToAgentName(raw, localDevice)
     if ('error' in legacy) return legacy
-    if (!raw.trim().endsWith(']')) {
+    if (!raw.trim().endsWith(']') && raw.includes(':')) {
+      // `name:device` names exactly one row (or the identity an old, merged
+      // name now stands for).
       const hit = this.agents.findByIdentity({ device: legacy.ok.device, team, name: legacy.ok.name })
       if (hit) return hit.agent_id
-      // `name:device` names exactly one row. A bare name with no local holder
-      // falls through to the roster: it resolves when exactly one agent on any
-      // device (a peer-mirrored one included) holds it, and is refused with the
-      // candidates otherwise.
-      if (raw.includes(':')) return { error: 'unknown_recipient' }
+      return resolveAlias(this.db, legacy.ok.device, team, legacy.ok.name) ?? { error: 'unknown_recipient' }
     }
+    // A bare name is resolved over every device the same way: the unique
+    // holder, else the unique live holder, else refused with the candidates.
+    // It never silently prefers this device.
     const roster = this.db.prepare(
-      `SELECT agent_id, device, name FROM agents WHERE team=? AND role != '__channel_proxy__'`
-    ).all(team) as Array<{ agent_id: string; device: string; name: string }>
-    const resolved = resolveAgentAddress(raw, roster, { localDevice })
+      `SELECT agent_id, device, name, last_seen_at, binding_lost FROM agents WHERE team=? AND role != '__channel_proxy__'`
+    ).all(team) as Array<{ agent_id: string; device: string; name: string; last_seen_at: string; binding_lost: number }>
+    const ttlMs = REACHABLE_MS_DEFAULT
+    const addressable = roster.map((row) => ({
+      agent_id: row.agent_id, device: row.device, name: row.name,
+      live: Number(row.binding_lost ?? 0) !== 1 && isAgentLive(row, { ttlMs }),
+    }))
+    const resolved = resolveAgentAddress(raw, addressable)
+    if ('error' in resolved && resolved.error === 'unknown_recipient' && !raw.trim().endsWith(']')) {
+      return resolveAlias(this.db, localDevice, team, legacy.ok.name) ?? resolved
+    }
     return 'error' in resolved ? resolved : resolved.agent_id
   }
 

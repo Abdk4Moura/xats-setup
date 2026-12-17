@@ -194,7 +194,13 @@ export class AgentsRepo {
       const sameProcess = input.runtime_ui_pid !== undefined &&
         existing.runtime_ui_pid !== null &&
         existing.runtime_ui_pid === input.runtime_ui_pid
-      const sameIdentity = sameSession || sameProcess
+      // A Claude row with no session (registered before session keys, or by a
+      // bare register_agent) is adopted by the session that now claims its name:
+      // Claude names are derived from the session id, so this is the same
+      // session recovering, and a `<name>-2` would split its mailbox.
+      const adoptsSessionless = input.agent_type === 'claude-code' && existing.agent_type === 'claude-code' &&
+        existing.session_key === null && sessionKey !== null
+      const sameIdentity = sameSession || sameProcess || adoptsSessionless
       const bindingLost = Number(existing.binding_lost ?? 0) === 1
       const live = isAgentLive({ last_seen_at: existing.last_seen_at }, { ttlMs }) && !bindingLost
       // A retained Claude mailbox keeps its identity across reconnects, but a

@@ -1,4 +1,5 @@
 import type Database from 'better-sqlite3'
+import { mergeSplitIdentities } from './merge-split-identities.js'
 import { initLocalDeliverySchema } from './local-delivery.js'
 
 const DDL = [
@@ -279,6 +280,7 @@ export function applySchema(
   migrateAgentsBindingLostColumn(db)
   initLocalDeliverySchema(db)
   if (opts.localDevice !== undefined) relabelLocalDevice(db, opts.localDevice, opts.unrecordedPriorDevice)
+  mergeSplitIdentities(db)
 }
 
 /**

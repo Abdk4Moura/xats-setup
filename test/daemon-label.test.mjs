@@ -141,13 +141,20 @@ test('a loopback register may name another device only for a peer shadow', { tim
   assert.equal(shadow.status, 200);
   const local = await post(started.base, '/api/register', { name: 'alice', team: 'default', agent_type: 'custom' });
   assert.equal(local.status, 200);
-  // Same name on two devices: bare name prefers the local holder, name:device is exact.
-  await post(started.base, '/api/register', { name: 'bob', team: 'default', agent_type: 'custom' });
+  // A bare name held only on another device resolves there.
+  const remoteOnly = await post(started.base, '/api/send', { from: { team: 'default', name: 'alice' }, to: { team: 'default', name: 'bob' }, body: 'r', auto_poke: false });
+  assert.equal(remoteOnly.data.recipients?.[0], shadow.data.agent_id);
+  // Same live name on two devices: a bare name never silently picks this
+  // device; it is refused with both candidates. name:device is exact.
+  const localBob = await post(started.base, '/api/register', { name: 'bob', team: 'default', agent_type: 'custom' });
   const bare = await post(started.base, '/api/send', { from: { team: 'default', name: 'alice' }, to: { team: 'default', name: 'bob' }, body: 'b', auto_poke: false });
+  assert.equal(bare.data.error, 'ambiguous_address');
+  assert.deepEqual(bare.data.candidates.map((c) => c.device).sort(), ['elsewhere', 'home']);
   const exact = await post(started.base, '/api/send', { from: { team: 'default', name: 'alice' }, to: { team: 'default', name: 'bob:elsewhere' }, body: 'e', auto_poke: false });
   assert.equal(exact.status, 200);
   assert.equal(exact.data.recipients[0], shadow.data.agent_id);
-  assert.notEqual(bare.data.recipients[0], shadow.data.agent_id);
+  const exactLocal = await post(started.base, '/api/send', { from: { team: 'default', name: 'alice' }, to: { team: 'default', name: 'bob:home' }, body: 'l', auto_poke: false });
+  assert.equal(exactLocal.data.recipients[0], localBob.data.agent_id);
   // Only remote holders of a name, more than one: refused with candidates.
   await post(started.base, '/api/register', { name: 'carol', team: 'default', role: '__peer_shadow__', agent_type: 'custom', device: 'one' });
   await post(started.base, '/api/register', { name: 'carol', team: 'default', role: '__peer_shadow__', agent_type: 'custom', device: 'two' });
