@@ -13,6 +13,7 @@ import http from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
 import { spawn } from 'node:child_process'
+import { once } from 'node:events'
 import { fileURLToPath } from 'node:url'
 import esbuild from 'esbuild'
 
@@ -71,7 +72,7 @@ const HOSTS = {
   },
 }
 
-async function stubBus(t) {
+async function stubBus() {
   const registers = []
   const server = http.createServer(async (req, res) => {
     let raw = ''
@@ -83,14 +84,35 @@ async function stubBus(t) {
       : { ok: true, messages: [], agents: [] }))
   })
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
-  t.after(() => new Promise(resolve => { server.closeAllConnections?.(); server.close(resolve) }))
-  return { registers, base: `http://127.0.0.1:${server.address().port}` }
+  const close = () => new Promise(resolve => { server.closeAllConnections?.(); server.close(() => resolve()) })
+  return { registers, base: `http://127.0.0.1:${server.address().port}`, close }
 }
 
-async function registerOnce(t, kind, purpose) {
+// Teardown is one ordered sequence in `finally`, not separate after-hooks:
+// the child is killed and its exit awaited (on Windows a live process keeps
+// its working directory locked), then the stub bus is closed, then the
+// directory removed. As separate hooks, an EBUSY from the removal skipped the
+// bus close, and the still-listening server kept this test file from ever
+// exiting (CI run 50004976820, Windows, cancelled at the job timeout).
+async function registerOnce(kind, purpose) {
   const host = HOSTS[kind]
   const root = fs.mkdtempSync(path.join(os.tmpdir(), `xats-plugin-purpose-${kind}-`))
-  t.after(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }))
+  let bus
+  let child
+  try {
+    return await registerIn(root, host, kind, purpose, (b) => { bus = b }, (c) => { child = c })
+  } finally {
+    if (child && child.exitCode === null && child.signalCode === null) {
+      const exited = once(child, 'exit')
+      child.kill('SIGKILL')
+      await exited
+    }
+    await bus?.close()
+    fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 })
+  }
+}
+
+async function registerIn(root, host, kind, purpose, setBus, setChild) {
   for (const [name, source] of Object.entries(host.fakes)) fakeModule(root, name, source)
   const out = await esbuild.build({
     entryPoints: [path.join(repo, host.source)], bundle: true, format: 'esm', platform: 'node',
@@ -99,7 +121,8 @@ async function registerOnce(t, kind, purpose) {
   fs.writeFileSync(path.join(root, 'plugin.mjs'), out.outputFiles[0].text)
   fs.writeFileSync(path.join(root, 'run.mjs'), `const mod = await import('./plugin.mjs')\n${host.drive}\n`)
 
-  const bus = await stubBus(t)
+  const bus = await stubBus()
+  setBus(bus)
   const home = path.join(root, 'home')
   fs.mkdirSync(home)
   const env = { ...process.env, HOME: home, USERPROFILE: home, XATS_BASE_URL: bus.base, XATS_TEAM: 'default',
@@ -109,25 +132,22 @@ async function registerOnce(t, kind, purpose) {
   delete env.XATS_LABEL
   if (purpose !== undefined) env.XATS_PURPOSE = purpose
   const child = spawn(process.execPath, [path.join(root, 'run.mjs')], { cwd: root, env, stdio: ['ignore', 'ignore', 'pipe'] })
+  setChild(child)
   let stderr = ''
   child.stderr.on('data', c => { stderr += c })
-  try {
-    const deadline = Date.now() + 15000
-    while (bus.registers.length === 0) {
-      if (Date.now() > deadline) throw new Error(`${kind} never registered (exit ${child.exitCode})\n${stderr.slice(-1500)}`)
-      await new Promise(r => setTimeout(r, 50))
-    }
-    return bus.registers[0]
-  } finally {
-    child.kill('SIGKILL')
+  const deadline = Date.now() + 15000
+  while (bus.registers.length === 0) {
+    if (Date.now() > deadline) throw new Error(`${kind} never registered (exit ${child.exitCode})\n${stderr.slice(-1500)}`)
+    await new Promise(r => setTimeout(r, 50))
   }
+  return bus.registers[0]
 }
 
 for (const kind of Object.keys(HOSTS)) {
-  test(`${kind}: XATS_PURPOSE becomes the purpose label; unset sends none`, { timeout: 60000 }, async t => {
-    const labelled = await registerOnce(t, kind, 'lifecycle lane')
+  test(`${kind}: XATS_PURPOSE becomes the purpose label; unset sends none`, { timeout: 60000 }, async () => {
+    const labelled = await registerOnce(kind, 'lifecycle lane')
     assert.equal(labelled.purpose, 'lifecycle lane')
-    const unlabelled = await registerOnce(t, kind, undefined)
+    const unlabelled = await registerOnce(kind, undefined)
     assert.equal('purpose' in unlabelled, false, 'unset keeps whatever the identity has')
   })
 }
