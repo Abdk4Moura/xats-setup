@@ -1,5 +1,5 @@
 import type Database from 'better-sqlite3'
-import { backfillHostAdmitted } from './coordination.js'
+import { dropUnprovenHostReceipts } from './coordination.js'
 import { mergeSplitIdentities } from './merge-split-identities.js'
 import { initLocalDeliverySchema } from './local-delivery.js'
 import { initCoordinationSchema } from './coordination-schema.js'
@@ -292,7 +292,7 @@ export function applySchema(
   migrateAgentsPurposeColumn(db)
   initLocalDeliverySchema(db)
   initCoordinationSchema(db)
-  backfillHostAdmitted(db)
+  dropUnprovenHostReceipts(db)
   if (opts.localDevice !== undefined) relabelLocalDevice(db, opts.localDevice, opts.unrecordedPriorDevice)
   mergeSplitIdentities(db)
   migrateOwnerChannel(db)

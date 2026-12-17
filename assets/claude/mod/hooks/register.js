@@ -199,6 +199,9 @@ export async function nativeSubmit($, hint, message, text) {
   try { if (String(await $.env.get("XATS_NATIVE_DELIVERY")) === "notice") request.delivery = "notice"; }
   catch { /* full-body native delivery is the default */ }
   if (request.delivery === "body" && typeof message.body !== "string") throw new Error("native message body unavailable");
+  // What reaches the session decides read state: a body is the message, a
+  // notice only points at get_inbox (daemon: coordination.ts read rule).
+  deliveredByAttempt.set(hint.attempt_id, request.delivery);
   const content = request.delivery === "notice" ? text :
     `${message.subject ? `Subject: ${cleanLine(message.subject)}\n\n` : ""}${message.body}`;
   // Treat protocol-looking text in the body as data, not another sender header.
@@ -306,6 +309,8 @@ export const __nativeInternals = {
 const MOD_BUILD = "2026-11-22-native-body-v1";
 const TERMINAL_OUTCOMES = ["held", "refused", "expired", "failed"];
 let nativeReceipts = [];
+// attempt id -> what the host was given: "body" (native full delivery) or "notice".
+const deliveredByAttempt = new Map();
 let nativeFlushPromise = null;
 
 let lastSessionID = "";
@@ -1039,6 +1044,7 @@ async function processLocalHint($, hint) {
   let stage;
   try {
     const nativeStage = await nativeSubmit($, hint, batch[0], payloadText(batch));
+    if (nativeStage === null) deliveredByAttempt.set(hint.attempt_id, "notice");
     stage = nativeStage === null
       ? classifySubmitResult(await $.prompt.submit({ text: payloadText(batch) })) : nativeStage;
   } catch (error) {
@@ -1156,7 +1162,8 @@ async function performNativeReceiptFlush($) {
     }
     try {
       await localRequest($, "ack", { attempt_id: fact.attempt_id, stage: fact.stage,
-        ...(observation ? { observed_generation: fact.generation } : {}) }, lease);
+        ...(observation ? { observed_generation: fact.generation } : {}),
+        ...(deliveredByAttempt.has(fact.attempt_id) ? { delivered: deliveredByAttempt.get(fact.attempt_id) } : {}) }, lease);
     } catch (error) {
       if (!observation && [404, 409, 410].includes(error?.status)) { nativeReceipts.shift(); continue; }
       throw error;
@@ -1245,7 +1252,8 @@ async function localTick($) {
       return;
     }
     try {
-      await localRequest($, "ack", { attempt_id: localAck.attempt_id, stage: localAck.stage });
+      await localRequest($, "ack", { attempt_id: localAck.attempt_id, stage: localAck.stage,
+        ...(deliveredByAttempt.has(localAck.attempt_id) ? { delivered: deliveredByAttempt.get(localAck.attempt_id) } : {}) });
     } catch (error) {
       // The daemon does not know this attempt any more (a restart released it).
       // Keeping the ACK would retry it forever and starve the next wait.
@@ -1738,6 +1746,7 @@ export const __internals = {
     idleWakes = 0;
     idleWakeLast = "";
     nativeReceipts = [];
+    deliveredByAttempt.clear();
     nativeFlushPromise = null;
     localWaiting = false;
     localEpoch += 1;

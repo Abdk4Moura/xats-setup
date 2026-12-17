@@ -21,9 +21,10 @@ export function recordReads(db: Database.Database, agentId: string, messageIds: 
  * receipt for it exists (message_reads), and a receipt is written in exactly
  * two cases, both facts the daemon holds itself:
  *   1. the agent's own implicit get_inbox returned it (recordReads above);
- *   2. the host confirmed it was delivered into the agent's session: a
- *      local-delivery or native receipt at one of HOST_ADMITTED_STAGES
- *      (recordHostAdmitted below).
+ *   2. the host confirmed the message BODY was delivered into the agent's
+ *      session: a local-delivery or native receipt at one of
+ *      HOST_ADMITTED_STAGES that says `delivered: body` (recordHostAdmitted
+ *      below). A notice that only points at get_inbox does not count.
  * For a local agent, mail its mailbox cursor has passed is read as well.
  * Unread counts, the idle wake, delivery warnings and the retention prune all
  * read receipts through unreadReceiptClause, so they cannot disagree.
@@ -53,24 +54,29 @@ export function recordHostAdmitted(db: Database.Database, agentId: string, event
   ).run(agentId, new Date(atMs).toISOString(), eventId, agentId)
 }
 
-/** Receipts for host admissions recorded before this rule existed. Idempotent. */
-export function backfillHostAdmitted(db: Database.Database): number {
+/**
+ * Undo receipts that an earlier build wrote for every host admission, notices
+ * included (2026-12-17). A receipt for mail the agent's cursor has not passed,
+ * on a message the host admitted, came from that rule and not from a read:
+ * get_inbox moved the cursor over what it returned. Such a message is unread
+ * again, so get_inbox hands its body over. Idempotent.
+ */
+export function dropUnprovenHostReceipts(db: Database.Database): number {
   const has = (t: string) => Boolean(db.prepare(`SELECT 1 FROM sqlite_master WHERE type='table' AND name=?`).get(t))
-  if (!has('message_reads') || !has('local_delivery_outbox') || !has('local_delivery_attempts') || !has('local_delivery_facts')) return 0
-  const stages = HOST_ADMITTED_STAGES.filter((s) => s !== 'inbox-consumed').map((s) => `'${s}'`).join(',')
-  return db.prepare(
-    `INSERT OR IGNORE INTO message_reads (message_id, agent_id, read_at)
-     SELECT m.id, o.agent_id, strftime('%Y-%m-%dT%H:%M:%fZ', MIN(f.observed_at) / 1000.0, 'unixepoch')
-       FROM local_delivery_facts f
-       JOIN local_delivery_attempts a ON a.attempt_id = f.attempt_id
-       JOIN local_delivery_outbox o ON o.message_id = a.message_id AND o.agent_id = a.agent_id
-       JOIN messages m ON m.event_id = o.event_id AND (m.to_agent_id = o.agent_id OR m.to_agent_id IS NULL)
-      WHERE f.stage IN (${stages})
-        -- An event id can be issued again after a database restore: a receipt
-        -- never belongs to a message sent after the host admitted it.
-        AND m.sent_at <= strftime('%Y-%m-%dT%H:%M:%fZ', f.observed_at / 1000.0, 'unixepoch')
-      GROUP BY m.id, o.agent_id`
+  if (!has('message_reads') || !has('local_delivery_outbox')) return 0
+  db.exec(`CREATE TABLE IF NOT EXISTS daemon_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)`)
+  const done = db.prepare(`SELECT 1 FROM daemon_meta WHERE key='host_receipts_dropped'`).get()
+  if (done) return 0
+  const changes = db.prepare(
+    `DELETE FROM message_reads WHERE rowid IN (
+       SELECT r.rowid FROM message_reads r
+         JOIN messages m ON m.id = r.message_id
+         JOIN agents a ON a.agent_id = r.agent_id
+        WHERE m.event_id > a.last_processed_event_id
+          AND EXISTS (SELECT 1 FROM local_delivery_outbox o WHERE o.agent_id = r.agent_id AND o.event_id = m.event_id))`
   ).run().changes
+  db.prepare(`INSERT OR REPLACE INTO daemon_meta(key, value) VALUES ('host_receipts_dropped', ?)`).run(new Date().toISOString())
+  return changes
 }
 
 export function readsFor(db: Database.Database, messageId: string): ReadReceipt[] {

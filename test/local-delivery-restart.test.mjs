@@ -111,11 +111,11 @@ test('a stored row survives a daemon restart, gains a generation, and a real rea
 
     const inbox = await fetch(`${daemon.base}/api/inbox?team=default&name=restart-agent`)
     assert.equal(inbox.status, 200)
-    // The host confirmed it into the session (host-queued), so it is read: an
-    // implicit get_inbox does not hand it over again, and still moves the
-    // cursor past it (one unread rule, coordination.ts).
+    // A host-queued notice (no delivered body) is not a read: the implicit
+    // get_inbox hands the body over and moves the cursor past it.
     const messages = (await inbox.json()).messages
-    assert.deepEqual(messages.map((m) => m.body), [])
+    assert.equal(messages.length, 1)
+    assert.equal(messages[0].body, 'pending across restart')
 
     conn = db()
     const consumed = outbox(conn, sent.data.message_id)

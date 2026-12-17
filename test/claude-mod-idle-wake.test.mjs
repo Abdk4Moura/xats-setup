@@ -139,10 +139,10 @@ test('a session reads its inbox and the idle notice no longer lists that mail; a
   await post('/api/register', { name: 'lane', team: 'default', agent_type: 'custom' })
   const send = (body) => post('/api/send', { from: { name: 'lane', team: 'default' }, to: { name: 'claude-lead' }, body })
 
-  // One report the host confirmed into the session, two it never confirmed.
+  // One report whose body the host confirmed into the session, two it never confirmed.
   await send('report delivered and confirmed')
   const [hint] = (await get('/api/local-delivery/wait?timeout_ms=0', token)).data.hints
-  assert.equal((await post('/api/local-delivery/ack', { attempt_id: hint.attempt_id, stage: 'host-queued' }, token)).status, 200)
+  assert.equal((await post('/api/local-delivery/ack', { attempt_id: hint.attempt_id, stage: 'host-queued', delivered: 'body' }, token)).status, 200)
   await send('report written, never confirmed')
   await send('old report the cursor never reached')
   const Database = require('better-sqlite3')
