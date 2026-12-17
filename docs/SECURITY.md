@@ -76,9 +76,22 @@ Every later request must be signed by that key and come from that member's
 overlay address. The listener binds the overlay address only.
 
 Revocation: membership is re-read every 15 seconds. A device the overlay no
-longer lists loses its binding at the next read and its agents are removed. If
-the overlay stops answering for 90 seconds, no overlay-bound peer is trusted
-until it answers again.
+longer lists loses its binding at the next read and its agents are removed.
+While the overlay is not answering (its last answer is older than 90 seconds),
+members already bound under its last answer stay bound and nobody new is bound;
+the first fresh answer removes any member that left meanwhile.
+
+## Fallback path
+
+Cross-machine delivery does not depend on the overlay alone. Each bridge tells
+its trusted peers (authenticated `GET /xats/peer/v1/endpoints`) where else it
+listens: its non-overlay addresses. When the main listener is bound to the
+overlay address, a second listener on the other interfaces serves only peers
+that are already trusted; it never pairs or binds anyone. Requests go over the
+primary endpoint and move to a fallback endpoint automatically when the primary
+is unreachable, re-trying the primary once a minute. `peer status` shows the
+path in use per peer. TLS pinning and request signatures are the same on every
+path; a peer behind NAT still reaches the other side and pulls its mail.
 
 Limits: trust is per device, not per user on that device; any local process on
 a member device can present itself from that device's address. An overlay

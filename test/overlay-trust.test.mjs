@@ -273,7 +273,7 @@ async function ok(port, method, pathname, body) {
 
 // Three devices: alpha and beta are the owner's; gamma is on the overlay but
 // not a member of alpha's mesh.
-async function mesh(t, { provider = (self) => new FakeMembership(self) } = {}) {
+async function mesh(t, { provider = (self) => new FakeMembership(self), fallback = false } = {}) {
   const base = fs.mkdtempSync(path.join(os.tmpdir(), 'xats-tunlion-'));
   const closers = [];
   t.after(async () => {
@@ -302,6 +302,7 @@ async function mesh(t, { provider = (self) => new FakeMembership(self) } = {}) {
       membershipProvider: membership,
       membershipRefreshMs: 600_000,
       memberDialPorts: [port],
+      fallback: typeof fallback === 'function' ? fallback(name) : fallback,
     });
     closers.push(() => runtime.close());
     devices[name] = { daemon, membership, runtime, key: keys[name], address: addr[name] };
@@ -464,14 +465,23 @@ test('a device removed from the overlay loses xats trust at the next check, with
   const agents = (await ok(alpha.daemon.port, 'GET', '/api/agents/all')).agents;
   assert.ok(!agents.some((agent) => agent.device === 'beta'), 'its agents are gone from alpha');
 
-  // The overlay stops answering: nothing overlay-bound is trusted (fails closed).
+  // The overlay stops answering: members bound under its last answer stay
+  // bound (the fallback path needs them), nobody new is bound, and the first
+  // fresh answer still removes a departed member.
   alpha.membership.answer.members = [member(keys.alpha, 'alpha', addr.alpha), member(keys.beta, 'beta', addr.beta)];
   await rounds(alpha.runtime);
   assert.equal(alpha.runtime.trustStore.list().length, 1, 'back once the overlay lists it again');
   alpha.membership.snapshot.at -= alpha.membership.maxAgeMs + 1;
   alpha.membership.down = true;
   await rounds(alpha.runtime);
-  assert.equal(alpha.runtime.trustStore.list().length, 0, 'a stale answer trusts nobody');
+  assert.equal(alpha.runtime.trustStore.list().length, 1, 'a stale answer keeps what it bound');
+  assert.equal(alpha.runtime.trustStore.list()[0].overlayFresh, false);
+  const strangerHello = await requestPeer({ peer: alphaAtBeta, identity: devices.gamma.runtime.identity, method: 'POST', path: `${PEER_API_PREFIX}/overlay/hello`, body: { info: signedPeerInfo(devices.gamma.runtime.identity, devices.gamma.runtime.tlsIdentity), endpoint: 'https://127.0.0.4:1' }, localAddress: devices.gamma.address });
+  assert.equal(strangerHello.status, 403, 'nobody new is bound while the overlay is down');
+  alpha.membership.down = false;
+  alpha.membership.answer.members = [member(keys.alpha, 'alpha', addr.alpha)];
+  await rounds(alpha.runtime);
+  assert.equal(alpha.runtime.trustStore.list().length, 0, 'a fresh answer without it removes it');
 });
 
 test('a member that cannot be dialled still federates by dialling out', { timeout: 120_000, skip: !LOOPBACK_ALIASES && 'needs 127.0.0.0/8 aliases' }, async (t) => {
@@ -564,4 +574,53 @@ test('setup turns the peer service on only when an overlay membership provider a
   // An explicit manual choice is respected.
   fs.writeFileSync(path.join(dir, 'config.json'), JSON.stringify({ version: 1, autoApprove: 'manual' }));
   assert.equal((await overlayMembershipAnswers(dir, { env, tunlionClient: tunlionUp, tailscaleClient: none })).answers, false);
+});
+
+test('when the overlay breaks, delivery moves to the fallback path by itself and status says so', { timeout: 150_000, skip: !LOOPBACK_ALIASES && 'needs 127.0.0.0/8 aliases' }, async (t) => {
+  if (!fs.existsSync(daemonEntry)) return t.skip(`bundled daemon missing: ${daemonEntry}`);
+  // Each device's "public" address is 127.0.1.x; its overlay address 127.0.0.x.
+  const pub = { alpha: '127.0.1.2', beta: '127.0.1.3', gamma: '127.0.1.4' };
+  const fport = await freePort('127.0.0.1');
+  const { devices } = await mesh(t, { fallback: (name) => ({ host: pub[name], port: fport, advertise: [`https://${pub[name]}:${fport}`] }) });
+  const { alpha, beta } = devices;
+  await ok(alpha.daemon.port, 'POST', '/api/register', { name: 'alice', team: 'default', agent_type: 'custom' });
+  await ok(beta.daemon.port, 'POST', '/api/register', { name: 'bob', team: 'default', agent_type: 'custom' });
+  await rounds(alpha.runtime, beta.runtime);
+  await waitFor(async () => {
+    await syncs(alpha.runtime, beta.runtime);
+    return alpha.runtime.status().federation.peers.some((p) => p.fallbackEndpoints?.length) &&
+      beta.runtime.status().federation.peers.some((p) => p.fallbackEndpoints?.length);
+  });
+  assert.equal(alpha.runtime.status().federation.peers[0].path, 'primary');
+
+  // The overlay breaks on both sides: its listeners are gone and the overlay
+  // stops answering membership.
+  await alpha.runtime.closeOverlayListenerForTest();
+  await beta.runtime.closeOverlayListenerForTest();
+  for (const device of [alpha, beta]) {
+    device.membership.snapshot.at -= device.membership.maxAgeMs + 1;
+    device.membership.down = true;
+  }
+  const sent = await api(alpha.daemon.port, 'POST', '/api/send', { from: { team: 'default', name: 'alice' }, to: { team: 'default', name: 'bob:beta' }, body: 'over the fallback' });
+  assert.equal(sent.status, 200, JSON.stringify(sent.data));
+  await waitFor(async () => {
+    await syncs(alpha.runtime, beta.runtime);
+    return (await ok(beta.daemon.port, 'GET', '/api/inbox?team=default&name=bob&since_event_id=0')).messages.find((m) => m.body === 'over the fallback');
+  }, 60_000);
+  const state = alpha.runtime.status().federation.peers[0];
+  assert.equal(state.path, 'fallback');
+  assert.equal(state.via, `https://${pub.beta}:${fport}`);
+  await api(beta.daemon.port, 'POST', '/api/send', { from: { team: 'default', name: 'bob' }, to: { team: 'default', name: 'alice:alpha' }, body: 'back over the fallback' });
+  await waitFor(async () => {
+    await syncs(beta.runtime, alpha.runtime);
+    return (await ok(alpha.daemon.port, 'GET', '/api/inbox?team=default&name=alice&since_event_id=0')).messages.find((m) => m.body === 'back over the fallback');
+  }, 60_000);
+  // The fallback listener trusts only bound peers: gamma is refused there.
+  const gamma = devices.gamma;
+  const info = await readPeerInfo(`https://${pub.alpha}:${fport}`);
+  const pin = { deviceId: info.device_id, publicKey: info.public_key, tlsCertificate: info.tls_certificate, tlsFingerprint: info.tls_fingerprint, endpoint: `https://${pub.alpha}:${fport}` };
+  const refused = await requestPeer({ peer: pin, identity: gamma.runtime.identity, method: 'GET', path: `${PEER_API_PREFIX}/agents/roster` });
+  assert.equal(refused.status, 403);
+  const hello = await requestPeer({ peer: pin, identity: gamma.runtime.identity, method: 'POST', path: `${PEER_API_PREFIX}/overlay/hello`, body: { info: signedPeerInfo(gamma.runtime.identity, gamma.runtime.tlsIdentity), endpoint: 'https://127.0.1.4:1' } });
+  assert.notEqual(hello.status, 200, 'no binding is made on the fallback listener');
 });
