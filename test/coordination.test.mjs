@@ -1,5 +1,6 @@
 // Coordination state the daemon owns: tasks, read receipts, agent activity and
 // typed message fields. One real bundled daemon, real MCP sessions.
+import './helpers/hermetic.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';

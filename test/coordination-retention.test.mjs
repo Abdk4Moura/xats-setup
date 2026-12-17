@@ -2,6 +2,7 @@
 // message, activity with its agent, and a finished task after the window. An
 // open task is never aged out, and a schema restart keeps tasks (the upstream
 // schema drops a legacy table named `tasks` on every start).
+import './helpers/hermetic.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';

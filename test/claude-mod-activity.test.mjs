@@ -1,4 +1,5 @@
 // The Claude mod reports busy/idle and the last tool call to the daemon.
+import './helpers/hermetic.mjs';
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { __internals, register } from '../assets/claude/mod/hooks/register.js'

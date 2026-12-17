@@ -1,5 +1,6 @@
 // The OpenCode plugin reports session status (busy/idle) and each tool call to
 // the daemon's activity endpoint, under the identity the session ends up with.
+import './helpers/hermetic.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';

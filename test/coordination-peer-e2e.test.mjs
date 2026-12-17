@@ -5,6 +5,7 @@
 // is the recipient's own implicit inbox read on ITS daemon; the sender sees it
 // on its own daemon once beta's bridge reports it, by push (the arrival wake,
 // no sync tick) or, when beta cannot dial alpha, on alpha's pull.
+import './helpers/hermetic.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
