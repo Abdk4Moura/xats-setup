@@ -66,6 +66,9 @@ export function backfillHostAdmitted(db: Database.Database): number {
        JOIN local_delivery_outbox o ON o.message_id = a.message_id AND o.agent_id = a.agent_id
        JOIN messages m ON m.event_id = o.event_id AND (m.to_agent_id = o.agent_id OR m.to_agent_id IS NULL)
       WHERE f.stage IN (${stages})
+        -- An event id can be issued again after a database restore: a receipt
+        -- never belongs to a message sent after the host admitted it.
+        AND m.sent_at <= strftime('%Y-%m-%dT%H:%M:%fZ', f.observed_at / 1000.0, 'unixepoch')
       GROUP BY m.id, o.agent_id`
   ).run().changes
 }

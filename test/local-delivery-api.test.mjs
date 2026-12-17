@@ -338,3 +338,20 @@ test('host admissions recorded before the read rule existed become receipts at s
     assert.ok(db.prepare('SELECT 1 FROM message_reads WHERE message_id=? AND agent_id=?').get(sent.data.message_id, f.recipient.agent_id))
   })
 })
+
+test('the backfill never gives a receipt to a message that reused an event id after a restore', { skip: !deps, timeout: 30000 }, async t => {
+  const f = await fixture(t)
+  const sent = await f.send('admitted before the restore', false)
+  const hint = (await f.wait(f.token)).json().hints[0]
+  assert.equal((await f.post('/api/local-delivery/ack', { attempt_id: hint.attempt_id, stage: 'host-queued' }, f.token)).status, 200)
+  await f.withDb((db, { applySchema }) => {
+    // A restore put back an older database; the same event id was issued again
+    // to a newer message, while the old admission's facts were kept.
+    db.prepare('DELETE FROM message_reads').run()
+    const old = db.prepare('SELECT * FROM messages WHERE id=?').get(sent.data.message_id)
+    db.prepare('UPDATE messages SET id=?, body=?, sent_at=? WHERE id=?')
+      .run('reused-row', 'a newer message on a reused event id', new Date(Date.now() + 60_000).toISOString(), old.id)
+    applySchema(db)
+    assert.equal(db.prepare('SELECT 1 FROM message_reads WHERE message_id=?').get('reused-row'), undefined)
+  })
+})

@@ -1374,17 +1374,17 @@ async function onTurnCompleteActivity($, e, next) {
 // the one rule that decides waking is about the mailbox, not about messages: a
 // session that is idle while its mailbox cursor is behind gets one body-free
 // notice pointing at get_inbox. Reading the inbox is idempotent, so the notice
-// can never duplicate work; it is repeated only for newer mail, or after
-// IDLE_REWAKE_MS if the mail is still unread.
+// can never duplicate work. It is never repeated for the same mail: only a
+// message that was not in the last notice wakes the session again.
 const IDLE_WAKE_GRACE_MS = 30_000;
 const IDLE_UNREAD_GRACE_MS = 60_000;
-const IDLE_REWAKE_MS = 15 * 60_000;
 const IDLE_WAKE_CHECK_MS = 30_000;
 let turnRunning = false;
 let idleSince = Date.now();
 let idleWaking = false;
 let idleWakeTop = 0;
 let idleWakeAt = 0;
+let idleWakeSeen = new Set();
 let idleWakes = 0;
 let idleWakeLast = "";
 
@@ -1420,12 +1420,14 @@ async function idleWake($, now = Date.now()) {
     const oldest = Date.parse(unread[0].sent_at);
     if (Number.isFinite(oldest) && now - oldest < IDLE_UNREAD_GRACE_MS) return "fresh";
     const top = Math.max(...unread.map((m) => Number(m.event_id) || 0));
-    if (top <= idleWakeTop && now - idleWakeAt < IDLE_REWAKE_MS) return "woken";
+    // Only mail that was not in an earlier notice wakes the session again.
+    if (unread.every((m) => idleWakeSeen.has(Number(m.event_id)))) return "woken";
     const stage = classifySubmitResult(await $.prompt.submit({ text: idleWakeText(unread, data.has_more === true) }));
     idleWakeLast = `${new Date(now).toISOString()} ${unread.length} unread, ${stage}`;
     if (stage === "busy") return "busy";
     idleWakeTop = top;
     idleWakeAt = now;
+    for (const m of unread) idleWakeSeen.add(Number(m.event_id));
     idleWakes += 1;
     return stage;
   } catch (error) {
@@ -1732,6 +1734,7 @@ export const __internals = {
     idleWaking = false;
     idleWakeTop = 0;
     idleWakeAt = 0;
+    idleWakeSeen = new Set();
     idleWakes = 0;
     idleWakeLast = "";
     nativeReceipts = [];
