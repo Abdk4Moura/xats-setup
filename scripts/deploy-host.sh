@@ -1,7 +1,8 @@
 #!/bin/bash
 # Deploy one xats build to THIS host, self-reverting.
 # Usage: deploy-host.sh <snapshot-dir> <stamp> <revert-after-seconds>
-# <stamp> must sort after every earlier stamp on this host (use UTC time).
+# <stamp> names the deploy (for example the build); the backup directory is
+# deploy-<UTC time>-<stamp>, printed as the last line.
 # docs/deploy.md has the procedure and the 2026-12-17 incident this guards.
 #
 # Backs up the daemon database, daemon build, peer runtime, Claude mod, hook,
@@ -14,7 +15,9 @@ set -euo pipefail
 SNAP="$1"; STAMP="$2"; REVERT_AFTER="${3:-600}"
 X="$HOME/.xats"
 DBDIR="$HOME/.cross-agent-teams-mcp"
-BK="$X/backups/deploy-$STAMP"
+# The backup directory starts with the UTC time, so "the latest deploy" is the
+# last one in sort order whatever the stamp says.
+BK="$X/backups/deploy-$(date -u +%Y%m%dT%H%M%SZ)-$STAMP"
 mkdir -p "$BK"; chmod 700 "$BK"
 LOG="$BK/deploy.log"
 exec > >(tee -a "$LOG") 2>&1
@@ -45,7 +48,7 @@ cat > "$BK/revert.sh" <<EOF
 set -u
 exec >> "$BK/revert.log" 2>&1
 if [ -f "$BK/REVERTED" ]; then echo "already reverted; nothing to do \$(date -u)"; exit 0; fi
-latest=\$(ls -d "$X"/backups/deploy-* | sort | tail -1)
+latest=\$(ls -d "$X"/backups/deploy-[0-9]*Z-* | sort | tail -1)
 if [ "\$latest" != "$BK" ]; then echo "a later deploy (\$latest) exists; refusing to restore this older backup \$(date -u)"; exit 1; fi
 echo "revert start \$(date -u)"
 systemctl --user stop xats-peer.service
@@ -70,7 +73,7 @@ chmod 700 "$BK/revert.sh"
 # reverted, and no later deploy on this host. A stale watchdog from a deploy
 # that was reverted by hand once restored an old database over a newer deploy.
 detach() { if command -v setsid >/dev/null 2>&1; then setsid "$@"; else nohup "$@"; fi; }
-detach bash -c "sleep $REVERT_AFTER; [ -f '$BK/CONFIRMED' ] && exit 0; [ -f '$BK/REVERTED' ] && exit 0; latest=\$(ls -d '$X'/backups/deploy-* | sort | tail -1); [ \"\$latest\" = '$BK' ] || exit 0; '$BK/revert.sh'" >/dev/null 2>&1 < /dev/null &
+detach bash -c "sleep $REVERT_AFTER; [ -f '$BK/CONFIRMED' ] && exit 0; [ -f '$BK/REVERTED' ] && exit 0; latest=\$(ls -d '$X'/backups/deploy-[0-9]*Z-* | sort | tail -1); [ \"\$latest\" = '$BK' ] || exit 0; '$BK/revert.sh'" >/dev/null 2>&1 < /dev/null &
 trap 'echo "deploy step failed; reverting now"; "$BK/revert.sh"' ERR
 
 # --- install ---

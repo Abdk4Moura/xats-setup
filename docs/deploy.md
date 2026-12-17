@@ -5,16 +5,18 @@ one xats build on the host it runs on, self-reverting:
 
 1. It backs up the daemon database (with the daemon stopped), the daemon build,
    the peer runtime, the Claude mod, hook and settings, the agy bridge files,
-   the manifest and the Claude skill, into `~/.xats/backups/deploy-<stamp>/`.
+   the manifest and the Claude skill, into `~/.xats/backups/deploy-<UTC time>-<stamp>/` (printed as the last line).
 2. It installs the snapshot's daemon, peer runtime and agy bridge files, runs
    the installer's own `claude` component, and restarts only `xats-daemon` and
    `xats-peer`. tunlion and Claude sessions are never touched.
-3. It arms a watchdog: unless `deploy-<stamp>/CONFIRMED` appears within
-   `<revert-after-seconds>`, it runs `deploy-<stamp>/revert.sh`.
+3. It arms a watchdog: unless `CONFIRMED` appears in that directory within
+   `<revert-after-seconds>`, it runs that directory's `revert.sh`.
 
 The operator verifies the host (round trip both ways, rosters, the dry-run
 prune, mailbox merges) and then either touches `CONFIRMED` or runs `revert.sh`.
-Stamps must sort in time order (UTC `YYYYMMDDTHHMMSSZ`).
+The directory name starts with the UTC time, so the latest deploy on a host is
+the last one in sort order (the 2026-12-17 deploys named them `<build>-<time>`,
+which sorts by build, not time).
 
 The retention prune is not part of a start: the daemon prunes on its hourly
 cleanup pass. A deploy check reads "prune pending until the first hourly pass",

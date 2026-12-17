@@ -56,7 +56,9 @@ function host(t) {
   const deploy = (snap, stamp, revertAfter) => {
     const r = spawnSync('bash', [script, snap, stamp, String(revertAfter)], { env, encoding: 'utf8', timeout: 60_000 });
     assert.equal(r.status, 0, r.stdout + r.stderr);
-    return path.join(x, 'backups', `deploy-${stamp}`);
+    const bk = r.stdout.trim().split('\n').pop();
+    assert.ok(bk.startsWith(path.join(x, 'backups', 'deploy-')) && bk.endsWith(`-${stamp}`), bk);
+    return bk;
   };
   const live = () => ({
     build: fs.readFileSync(path.join(x, 'daemon/node_modules/xats-daemon/dist/cli.js'), 'utf8').trim(),
@@ -64,7 +66,7 @@ function host(t) {
   });
   const setDb = (text) => fs.writeFileSync(path.join(home, '.cross-agent-teams-mcp/data.db'), `${text}\n`);
   const revertByHand = (bk) => spawnSync('bash', [path.join(bk, 'revert.sh')], { env, encoding: 'utf8' });
-  return { deploy, build, live, setDb, revertByHand };
+  return { deploy, build, live, setDb, revertByHand, home };
 }
 
 test('a stale watchdog does not revert a newer confirmed deploy', { skip: !unix && 'bash deploy script: Linux and macOS hosts', timeout: 60_000 }, async (t) => {
@@ -94,6 +96,9 @@ test('a watchdog stands down when a later deploy exists, even if it was never re
 
 test('an unconfirmed deploy is still reverted by its own watchdog, and a revert by hand refuses an older backup', { skip: !unix && 'bash deploy script: Linux and macOS hosts', timeout: 60_000 }, async (t) => {
   const h = host(t);
+  // A backup directory in the 2026-12-17 naming (<build>-<time>) sorts after
+  // the timed names; it must not make a new deploy look stale.
+  fs.mkdirSync(path.join(h.home, '.xats', 'backups', 'deploy-d88167f-20261217T134811Z'), { recursive: true });
   const only = h.deploy(h.build('lone'), '20261217T110000Z', 3);
   assert.equal(h.live().build, 'build:lone');
   await delay(6000);
