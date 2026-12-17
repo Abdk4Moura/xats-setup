@@ -5,6 +5,7 @@
 // Each plugin source is bundled against small fake host modules and driven in
 // a child process (the plugins start timers that would keep the test alive)
 // against a stub bus that records what /api/register receives.
+import './helpers/hermetic.mjs';
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'

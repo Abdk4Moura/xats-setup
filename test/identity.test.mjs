@@ -7,6 +7,7 @@
 // rather than failing a clean checkout — set XATS_SETUP_TEST_DEPS to point at a
 // node_modules directory to force it.
 
+import './helpers/hermetic.mjs';
 import test, { before, after } from "node:test";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";

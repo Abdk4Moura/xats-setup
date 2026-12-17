@@ -1,3 +1,4 @@
+import './helpers/hermetic.mjs';
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { __internals as mod, __nativeInternals as native, nativeBridgeState, register } from '../assets/claude/mod/hooks/register.js'

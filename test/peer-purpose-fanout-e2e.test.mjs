@@ -1,6 +1,7 @@
 // Guard (W2): the purpose label is carried to peer mirrors on other devices,
 // list_agents shows it on remote rows, and send_fanout reaches local and
 // remote agents in one call. Two real bundled daemons, two paired bridges.
+import './helpers/hermetic.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';

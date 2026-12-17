@@ -1,5 +1,6 @@
 // list_agents filters and compact default, the purpose label, and send_fanout,
 // driven through the real MCP tools of an in-process daemon.
+import './helpers/hermetic.mjs';
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'

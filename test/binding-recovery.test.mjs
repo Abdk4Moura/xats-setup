@@ -1,4 +1,5 @@
 // The rebind rule is TypeScript, so bundle it the way the other daemon tests do.
+import './helpers/hermetic.mjs';
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'

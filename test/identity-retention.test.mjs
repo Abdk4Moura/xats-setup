@@ -1,6 +1,7 @@
 // Identity retention: one-off sessions offline for days are pruned, durable
 // Claude sessions keep the 30-day contract, shadows go after a day, and no
 // identity that still holds undelivered mail is removed; it is reported.
+import './helpers/hermetic.mjs';
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'

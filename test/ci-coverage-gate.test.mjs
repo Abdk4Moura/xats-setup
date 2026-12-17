@@ -1,3 +1,4 @@
+import './helpers/hermetic.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { assertCoverage, criticalTests, NAMESPACE_TESTS } from '../scripts/assert-ci-coverage.mjs';

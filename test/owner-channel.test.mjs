@@ -1,5 +1,6 @@
 // Owner channel, owner signatures, adopted-name keepalive and bind recovery,
 // against the real daemon (daemon/dist/cli.js). Test keys only.
+import './helpers/hermetic.mjs';
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'

@@ -1,5 +1,6 @@
 // Durable-identity semantics: a stable ref per mailbox, ambiguity refusal, and
 // presence expiry that never silently destroys identity.
+import './helpers/hermetic.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';

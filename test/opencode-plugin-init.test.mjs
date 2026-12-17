@@ -8,6 +8,7 @@
 // This test loads the real plugin source with a fake host module and no daemon,
 // then asserts that init returns immediately instead of waiting on the network.
 
+import './helpers/hermetic.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';

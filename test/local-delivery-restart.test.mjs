@@ -1,6 +1,7 @@
 // Criterion 3, data plane: a row that is STORED when the daemon dies must still
 // be claimable (gain a lease generation) after a real process restart, and a real
 // inbox read must then reconcile it to inbox-consumed with the cursor advanced.
+import './helpers/hermetic.mjs';
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'

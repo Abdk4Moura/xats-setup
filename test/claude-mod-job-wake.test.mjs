@@ -1,6 +1,7 @@
 // Background jobs are woken by the mod itself: it finds the job identity from
 // CLAUDE_JOB_DIR and submits a plugin prompt, with no Monitor on a wake file.
 // Also: the notice shows the daemon's owner verdict, never the sender's claim.
+import './helpers/hermetic.mjs';
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { __internals } from '../assets/claude/mod/hooks/register.js'

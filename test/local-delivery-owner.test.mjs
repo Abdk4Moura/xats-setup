@@ -1,5 +1,6 @@
 // Single delivery owner: a live local lease decides which component delivers.
 // The auto_poke flag controls the tmux wake only, never ownership.
+import './helpers/hermetic.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';

@@ -5,6 +5,7 @@
 // sender under its real name and device, replies to `from_name:from_device`, and
 // the reply arrives at A under B's real name and device. Bare names resolve when
 // unambiguous. No address an agent types ever contains a bridge-internal key.
+import './helpers/hermetic.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';

@@ -1,6 +1,7 @@
 // Item 8: a bare name resolves to its unique (live) holder on any device, a
 // recovering Claude session never gets a `<name>-2`, and mailboxes that an
 // older daemon split are merged back at start without losing unread mail.
+import './helpers/hermetic.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';

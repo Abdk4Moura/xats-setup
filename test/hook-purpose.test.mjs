@@ -1,5 +1,6 @@
 // The SessionStart hooks pass XATS_PURPOSE to the daemon as the identity's
 // purpose label, and omit it when unset so a resume keeps the stored label.
+import './helpers/hermetic.mjs';
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'

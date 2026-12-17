@@ -1,4 +1,5 @@
 // The owner signature rules (lib/owner-key.mjs). Test keys only.
+import './helpers/hermetic.mjs';
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'

@@ -8,6 +8,7 @@
 // own 127.0.0.x, and a device only ever sends from its own address, which is
 // the property tunlion's L3 gate enforces on the real overlay (a link's packets
 // must carry that link's key-derived source address).
+import './helpers/hermetic.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
