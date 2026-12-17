@@ -55,6 +55,29 @@ function hookRunner(baseUrl, home, conversation, extraEnv = {}) {
 }
 
 const notice = result => result.json.injectSteps[0].systemMessage.systemMessage
+
+// What these timing checks guard is the hook's own hard stop (HARD_STOP_MS,
+// 1500 ms in mcp-stdio/src/agy-hook.mjs): it never waits on a bad daemon past
+// it. Raw wall time also counts node startup and a loaded event loop: with
+// several suites at once on a 4-core box, startup alone passed 2 s and the
+// check failed while the hook waited on nothing. So the budget is the hard
+// stop plus a slack scaled by a node startup measured the same way, right
+// after the hook run (the machine's current load, in its own units).
+const HARD_STOP_MS = 1500
+function nodeStartupMs() {
+  return new Promise((resolve, reject) => {
+    const started = Date.now()
+    const child = spawn(process.execPath, ['-e', 'process.stdin.resume(); process.stdin.on("end", () => {})'], { stdio: ['pipe', 'ignore', 'ignore'] })
+    child.once('error', reject)
+    child.once('exit', () => resolve(Date.now() - started))
+    child.stdin.end('{}')
+  })
+}
+async function withinHardStop(result) {
+  const startup = await nodeStartupMs()
+  const budget = HARD_STOP_MS + Math.max(1000, 2 * startup)
+  return { ok: result.ms - startup < budget, detail: `${result.ms} ms in all, node startup ${startup} ms, budget ${budget} ms beyond startup` }
+}
 const CONV = '42074968-264f-4203-a419-2d675974533e'
 const nameFor = conv => pinnedCall('register_agent', {}, BASE, { 'antigravity.google/root_conversation_id': conv }, 'default').name
 
@@ -138,7 +161,7 @@ test('agy hook: the hook, the MCP bridge registration and the daemon are one age
   assert.match(notice(await run('PreInvocation')), /after bridge/)
 })
 
-test('agy hook: a daemon that is down means no output, quickly', { timeout: 30000 }, async t => {
+test('agy hook: a daemon that is down means no output, quickly', { timeout: 120000 }, async t => {
   const server = net.createServer()
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
   const port = server.address().port
@@ -150,7 +173,8 @@ test('agy hook: a daemon that is down means no output, quickly', { timeout: 3000
     const result = await run(event)
     assert.equal(result.code, 0)
     assert.equal(result.out, '')
-    assert.ok(result.ms < 2000, `${event} took ${result.ms} ms`)
+    const timing = await withinHardStop(result)
+    assert.ok(timing.ok, `${event}: ${timing.detail}`)
   }
 })
 
@@ -215,7 +239,7 @@ async function badServer(t, handler) {
   return `http://127.0.0.1:${server.address().port}`
 }
 
-test('agy hook: a slow or malformed daemon means no output, well under the hook timeout', { timeout: 30000 }, async t => {
+test('agy hook: a slow or malformed daemon means no output, well under the hook timeout', { timeout: 120000 }, async t => {
   const slow = await badServer(t, () => { /* never answers */ })
   const junk = await badServer(t, (req, res) => { res.writeHead(200, { 'content-type': 'application/json' }); res.end(req.url.startsWith('/api/inbox') ? '{"messages":"nope"}' : 'not json') })
   const empty = await badServer(t, (req, res) => { res.writeHead(200); res.end('null') })
@@ -227,7 +251,8 @@ test('agy hook: a slow or malformed daemon means no output, well under the hook 
       const result = await run(event)
       assert.equal(result.code, 0)
       assert.equal(result.out, '', `${event} against ${base}`)
-      assert.ok(result.ms < 3000, `${event} took ${result.ms} ms`)
+      const timing = await withinHardStop(result)
+      assert.ok(timing.ok, `${event} against ${base}: ${timing.detail}`)
     }
   }
 })
