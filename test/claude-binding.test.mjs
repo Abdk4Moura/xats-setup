@@ -33,12 +33,14 @@ async function fixture(fn, env = {}) {
   fs.copyFileSync(cli, path.join(dir, 'cli.js'))
   const port = await freePort()
   const base = `http://127.0.0.1:${port}`
-  const proc = spawn(process.execPath, [path.join(dir, 'cli.js'), 'daemon', '--port', String(port), '--device', 'bind-test', '--db', path.join(dir, 'state.db'), '--pid-file', path.join(dir, 'daemon.pid'), '--no-loopback-companion'], {
-    env: { ...process.env, ...env, CROSS_AGENT_TEAMS_MCP_HOME: dir }, stdio: ['ignore', 'pipe', 'pipe'],
-  })
+  let proc = null
   let stderr = ''
-  proc.stderr.on('data', chunk => { stderr += chunk.toString() })
-  try {
+  const start = async (startEnv) => {
+    stderr = ''
+    proc = spawn(process.execPath, [path.join(dir, 'cli.js'), 'daemon', '--port', String(port), '--device', 'bind-test', '--db', path.join(dir, 'state.db'), '--pid-file', path.join(dir, 'daemon.pid'), '--no-loopback-companion'], {
+      env: { ...process.env, ...startEnv, CROSS_AGENT_TEAMS_MCP_HOME: dir }, stdio: ['ignore', 'pipe', 'pipe'],
+    })
+    proc.stderr.on('data', chunk => { stderr += chunk.toString() })
     const deadline = Date.now() + 15000
     while (Date.now() < deadline) {
       if (proc.exitCode !== null) throw Error(`daemon exited ${proc.exitCode}: ${stderr}`)
@@ -46,10 +48,19 @@ async function fixture(fn, env = {}) {
       await new Promise(resolve => setTimeout(resolve, 100))
     }
     assert.equal((await fetch(`${base}/health`)).status, 200, `daemon startup: ${stderr}`)
-    return await fn(base)
-  } finally {
+  }
+  const stop = async () => {
+    if (!proc) return
     proc.kill('SIGKILL')
     await new Promise(resolve => { if (proc.exitCode !== null || proc.signalCode !== null) resolve(); else proc.once('exit', resolve) })
+    fs.rmSync(path.join(dir, 'daemon.pid'), { force: true })
+  }
+  try {
+    await start(env)
+    // `restart(env)`: the same database and port under a new environment.
+    return await fn(base, { restart: async (nextEnv = {}) => { await stop(); await start(nextEnv) } })
+  } finally {
+    await stop()
     fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 })
   }
 }
@@ -110,19 +121,26 @@ test('Claude first MCP call binds exactly its hook identity; resumes keep mailbo
   })
 })
 
- test('TTL reaper marks a keyed Claude row offline and resume keeps its mailbox identity', { timeout: 60000, skip: !deps || !fs.existsSync(cli) }, async () => {
-  await fixture(async base => {
+ // The reaper half runs with a 100 ms TTL; the resume half runs on the same
+// database under the normal TTL. One daemon with a 100 ms TTL for both halves
+// also reaped the resumed row before the MCP client reached get_inbox whenever
+// the machine was busy (a 403 on the MCP POST): a timing window, not a check.
+test('TTL reaper marks a keyed Claude row offline and resume keeps its mailbox identity', { timeout: 60000, skip: !deps || !fs.existsSync(cli) }, async () => {
+  await fixture(async (base, { restart }) => {
     const original = await post(base, '/api/register', { name: 'claude-resume', team: 'default', agent_type: 'claude-code', session_key: 'resume-key', bind_mcp: true })
     assert.equal(original.status, 200)
-    await new Promise(resolve => setTimeout(resolve, 400))
-    const agents = await (await fetch(`${base}/api/agents?team=default`)).json()
-    const row = agents.agents.find(agent => agent.agent_id === original.data.agent_id)
-    assert.equal(row?.online, false)
+    // Wait for the reaper itself, not for a guessed interval.
+    for (let offline = false; !offline;) {
+      await new Promise(resolve => setTimeout(resolve, 50))
+      const agents = await (await fetch(`${base}/api/agents?team=default`)).json()
+      offline = agents.agents.find(agent => agent.agent_id === original.data.agent_id)?.online === false
+    }
     // TTL expiry revokes the capability; it cannot bind after offline transition.
     const oldClient = await mcpClient(base)
     try {
       await assert.rejects(() => oldClient.client.callTool({name:'get_inbox', arguments:{xats_bind_token:original.data.bind_token}}))
     } finally { await oldClient.close() }
+    await restart({})
     const resumed = await post(base, '/api/register', { name: 'claude-resume', team: 'default', agent_type: 'claude-code', session_key: 'resume-key', bind_mcp: true })
     assert.equal(resumed.status, 200)
     assert.equal(resumed.data.agent_id, original.data.agent_id)

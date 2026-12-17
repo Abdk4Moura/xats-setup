@@ -139,7 +139,10 @@ test('peer federation: purpose labels travel to other devices and one fan-out re
     return view.agents.find((line) => line.startsWith('bob ['));
   });
   assert.match(bobLine, /^bob \[[0-9a-f]{8}\] on beta: lifecycle lane \(remote, seen \d+s ago\)$/);
-  assert.deepEqual((await coord.tool('list_agents', { role: 'lifecycle' })).agents, [bobLine], 'the label filters across devices');
+  // Compare the identity part only: the "seen Ns ago" age moves on between the
+  // two reads (it crossed a second boundary on a loaded machine).
+  const withoutAge = (line) => line.replace(/seen \d+s ago/, 'seen Ns ago');
+  assert.deepEqual((await coord.tool('list_agents', { role: 'lifecycle' })).agents.map(withoutAge), [withoutAge(bobLine)], 'the label filters across devices');
 
   // A label changed on the remote side follows on the next sync.
   const bobClient = await mcpClient(daemonB.port, { name: 'bob' });
