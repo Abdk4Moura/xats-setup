@@ -189,7 +189,18 @@ test('tailscale: whois names the node that sent a connection; anything else is u
 
 /* ------------------------------- the mesh -------------------------------- */
 
-const LOOPBACK_ALIASES = process.platform === 'linux';
+// The mesh tests give each device its own loopback address. Linux and
+// Windows route all of 127.0.0.0/8 to loopback; macOS needs `ifconfig lo0
+// alias` (the CI job adds them). Probe by binding rather than guess by platform.
+async function canBind(address) {
+  const server = net.createServer();
+  try {
+    await new Promise((resolve, reject) => server.once('error', reject).listen(0, address, resolve));
+    return true;
+  } catch { return false; }
+  finally { if (server.listening) await new Promise((resolve) => server.close(resolve)); }
+}
+const LOOPBACK_ALIASES = (await Promise.all(['127.0.0.2', '127.0.0.3', '127.0.0.4'].map(canBind))).every(Boolean);
 
 // The provider interface, with nothing behind it but a table.
 class FakeMembership extends OverlayMembership {

@@ -163,33 +163,51 @@ test('a loopback register may name another device only for a peer shadow', { tim
   assert.deepEqual(ambiguous.data.candidates.map((c) => c.device).sort(), ['one', 'two']);
 });
 
-function fakeOverlay(dir, name, script) {
-  const file = path.join(dir, name);
-  fs.writeFileSync(file, `#!/bin/sh\n${script}\n`, { mode: 0o755 });
+// A fake overlay CLI that prints `output`, kept in `<binary>.out` so a test can
+// change the answer between runs. The daemon runs the overlay binary directly,
+// without a shell. On POSIX the fake is a shell script. Windows runs only real
+// executables that way, so there the fake is a copy of node.exe named after
+// the overlay, answered by a preload (FAKE_OVERLAY_ENV) before any script loads.
+const FAKE_OVERLAY_PRELOAD = path.join(os.tmpdir(), `xats-fake-overlay-${process.pid}.cjs`);
+fs.writeFileSync(FAKE_OVERLAY_PRELOAD, [
+  "const path = require('node:path'), fs = require('node:fs');",
+  "if (/^(tunlion|tailscale)(\\.exe)?$/i.test(path.basename(process.execPath))) {",
+  "  process.stdout.write(fs.readFileSync(process.execPath + '.out', 'utf8'));",
+  '  process.exit(0);',
+  '}',
+].join('\n'));
+process.on('exit', () => { try { fs.rmSync(FAKE_OVERLAY_PRELOAD, { force: true }); } catch { /* best effort */ } });
+const FAKE_OVERLAY_ENV = process.platform === 'win32' ? { NODE_OPTIONS: `--require "${FAKE_OVERLAY_PRELOAD}"` } : {};
+
+function fakeOverlay(dir, name, output) {
+  const file = process.platform === 'win32' ? path.join(dir, `${name}.exe`) : path.join(dir, name);
+  if (process.platform === 'win32') fs.copyFileSync(process.execPath, file);
+  else fs.writeFileSync(file, '#!/bin/sh\ncat "$0.out"\n', { mode: 0o755 });
+  fs.writeFileSync(`${file}.out`, `${output}\n`);
   return file;
 }
 
-test('the default device label is the overlay name for this device (tunlion, then tailscale), and survives the overlay being down', { timeout: 90_000, skip: process.platform === 'win32' }, async (t) => {
+test('the default device label is the overlay name for this device (tunlion, then tailscale), and survives the overlay being down', { timeout: 90_000 }, async (t) => {
   const bin = fs.mkdtempSync(path.join(os.tmpdir(), 'xats-overlay-bin-'));
-  t.after(() => fs.rmSync(bin, { recursive: true, force: true }));
-  const tunlion = fakeOverlay(bin, 'tunlion', `echo '{"ok":true,"verb":"addr","name":"build-1","overlayV6":"fdf1:1af7:c30d::1","l3":{"mode":"kernel","state":"ready"}}'`);
-  const first = await startDaemon({ env: { XATS_OVERLAY_NAME: 'on', XATS_TUNLION: 'on', XATS_TUNLION_BIN: tunlion, XATS_TAILSCALE: 'off', XATS_TUNLION_SUDO: 'off' } });
+  t.after(() => fs.rmSync(bin, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }));
+  const tunlion = fakeOverlay(bin, 'tunlion', '{"ok":true,"verb":"addr","name":"build-1","overlayV6":"fdf1:1af7:c30d::1","l3":{"mode":"kernel","state":"ready"}}');
+  const first = await startDaemon({ env: { ...FAKE_OVERLAY_ENV, XATS_OVERLAY_NAME: 'on', XATS_TUNLION: 'on', XATS_TUNLION_BIN: tunlion, XATS_TAILSCALE: 'off', XATS_TUNLION_SUDO: 'off' } });
   if (first.skip) return t.skip(first.skip);
   assert.equal((await fetch(`${first.base}/health`).then((r) => r.json())).device, 'build-1');
   first.proc.kill('SIGKILL');
   await new Promise((r) => first.proc.once('exit', r));
   // tunlion installed but its daemon not answering: the last name is kept.
-  fs.writeFileSync(tunlion, `#!/bin/sh\necho '{"ok":true,"name":"build-1","overlayV6":"fdf1::9","l3":{"mode":"none","state":"down"}}'\n`, { mode: 0o755 });
-  const again = await startDaemon({ root: first.root, env: { XATS_OVERLAY_NAME: 'on', XATS_TUNLION: 'on', XATS_TUNLION_BIN: tunlion, XATS_TAILSCALE: 'off', XATS_TUNLION_SUDO: 'off' } });
+  fs.writeFileSync(`${tunlion}.out`, '{"ok":true,"name":"build-1","overlayV6":"fdf1::9","l3":{"mode":"none","state":"down"}}\n');
+  const again = await startDaemon({ root: first.root, env: { ...FAKE_OVERLAY_ENV, XATS_OVERLAY_NAME: 'on', XATS_TUNLION: 'on', XATS_TUNLION_BIN: tunlion, XATS_TAILSCALE: 'off', XATS_TUNLION_SUDO: 'off' } });
   t.after(() => again.proc.kill('SIGKILL'));
   assert.equal((await fetch(`${again.base}/health`).then((r) => r.json())).device, 'build-1');
   // tailscale names it when tunlion is absent.
-  const tailscale = fakeOverlay(bin, 'tailscale', `echo '{"BackendState":"Running","Self":{"HostName":"Abduls-MacBook","DNSName":"mac.tail1234.ts.net."}}'`);
-  const ts = await startDaemon({ env: { XATS_OVERLAY_NAME: 'on', XATS_TUNLION: 'off', XATS_TAILSCALE: 'on', XATS_TAILSCALE_BIN: tailscale } });
+  const tailscale = fakeOverlay(bin, 'tailscale', '{"BackendState":"Running","Self":{"HostName":"Abduls-MacBook","DNSName":"mac.tail1234.ts.net."}}');
+  const ts = await startDaemon({ env: { ...FAKE_OVERLAY_ENV, XATS_OVERLAY_NAME: 'on', XATS_TUNLION: 'off', XATS_TAILSCALE: 'on', XATS_TAILSCALE_BIN: tailscale } });
   t.after(() => ts.proc.kill('SIGKILL'));
   assert.equal((await fetch(`${ts.base}/health`).then((r) => r.json())).device, 'mac');
   // An explicit --device still wins.
-  const explicit = await startDaemon({ device: 'chosen', env: { XATS_OVERLAY_NAME: 'on', XATS_TUNLION_BIN: tunlion, XATS_TAILSCALE_BIN: tailscale } });
+  const explicit = await startDaemon({ device: 'chosen', env: { ...FAKE_OVERLAY_ENV, XATS_OVERLAY_NAME: 'on', XATS_TUNLION_BIN: tunlion, XATS_TAILSCALE_BIN: tailscale } });
   t.after(() => explicit.proc.kill('SIGKILL'));
   assert.equal((await fetch(`${explicit.base}/health`).then((r) => r.json())).device, 'chosen');
 });

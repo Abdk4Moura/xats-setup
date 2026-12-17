@@ -5,19 +5,6 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-// Skips that are a platform capability, not a missing dependency. A test is
-// named with the platforms that may skip it, or declares a known capability as
-// its skip reason. Anything else skipped fails the gate.
-const PLATFORM_SKIPS = new Map([
-  ['custom supervisor rejection happens before daemon or earlier agent files change', ['darwin', 'win32']],
-  ['the default device label is the overlay name for this device (tunlion, then tailscale), and survives the overlay being down', ['win32']],
-]);
-// macOS and Windows route only 127.0.0.1 without setup; the overlay trust
-// tests need several loopback addresses.
-const CAPABILITY_REASONS = new Map([
-  ['needs 127.0.0.0/8 aliases', ['darwin', 'win32']],
-]);
-
 export const criticalTests = [
   'same preferred name from two sessions stays two distinct identities',
   'every REST endpoint the adapters rely on exists and answers',
@@ -43,13 +30,11 @@ export function assertCoverage(log, { files, platform = process.platform }) {
   }
   const skips = [];
   for (const line of log.split(/\r?\n/)) {
-    const match = line.match(/^\s*ok \d+ - (.*?)\s+# SKIP(?:\s+(.*?))?\s*$/);
+    const match = line.match(/^\s*ok \d+ - (.*?)\s+# SKIP(?:\s|$)/);
     if (!match) continue;
     const name = match[1];
-    const reason = match[2] ?? '';
     const namespace = name === 'routed invite E2E: isolated peer subnets pair and federate through a router namespace';
-    const platformOnly = (PLATFORM_SKIPS.get(name) ?? []).includes(platform) ||
-      (CAPABILITY_REASONS.get(reason) ?? []).includes(platform);
+    const platformOnly = platform !== 'linux' && name === 'custom supervisor rejection happens before daemon or earlier agent files change';
     assert.ok(namespace || platformOnly, `Unexpected skipped test: ${name}`);
     skips.push(name);
   }

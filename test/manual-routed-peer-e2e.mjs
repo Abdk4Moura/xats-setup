@@ -85,16 +85,6 @@ async function stopChild(child) {
   }
 }
 
-async function daemonHealth(namespace) {
-  const js = `try { const r = await fetch('http://127.0.0.1:${daemonPort}/health', { signal: AbortSignal.timeout(500) }); process.stdout.write(r.ok ? 'ready' : 'not-ready'); } catch { process.exit(1); }`;
-  const output = execFileSync('ip', ['netns', 'exec', namespace, process.execPath, '--input-type=module', '-e', js], {
-    encoding: 'utf8',
-    timeout: 1500,
-    stdio: ['ignore', 'pipe', 'ignore'],
-  });
-  return output.trim() === 'ready';
-}
-
 async function startDaemon(namespace, id, dir) {
   fs.mkdirSync(dir, { recursive: true });
   const started = spawnInNamespace(namespace, [
@@ -102,10 +92,13 @@ async function startDaemon(namespace, id, dir) {
     '--db', path.join(dir, 'data.db'), '--pid-file', path.join(dir, 'daemon.pid'), '--device', id,
   ], { env: { ...process.env, CROSS_AGENT_TEAMS_MCP_HOME: dir } });
   daemonChildren.push(started.child);
+  // Ready is the daemon's own line, printed once it is listening. Probing
+  // /health from inside the namespace meant a fresh Node process per poll,
+  // killed after 1.5 s; on a loaded machine Node did not even boot in that
+  // time, so every probe failed and the wait ran out with a healthy daemon.
   await waitFor(async () => {
     if (started.child.exitCode !== null) throw new Error(started.stderr.join('') || `daemon_${id}_exited`);
-    try { return await daemonHealth(namespace); }
-    catch { return false; }
+    return started.stdout.join('').includes(`listening on 127.0.0.1:${daemonPort} `);
   });
   return started;
 }
