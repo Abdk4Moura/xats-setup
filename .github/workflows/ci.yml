@@ -59,7 +59,8 @@ jobs:
       # Linux and Windows route all of 127.0.0.0/8 to loopback; macOS does not.
       - name: Loopback aliases for the overlay mesh tests (macOS)
         if: runner.os == 'macOS'
-        run: for n in 2 3 4; do sudo ifconfig lo0 alias 127.0.0.$n up; done
+        # The list lives in test/helpers/loopback-aliases.mjs, next to the tests.
+        run: for a in $(node test/helpers/loopback-aliases.mjs); do sudo ifconfig lo0 alias "$a" up; done
       - name: Run all tests once and require actual critical coverage
         shell: bash
         run: |

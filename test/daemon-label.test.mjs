@@ -177,7 +177,10 @@ fs.writeFileSync(FAKE_OVERLAY_PRELOAD, [
   '}',
 ].join('\n'));
 process.on('exit', () => { try { fs.rmSync(FAKE_OVERLAY_PRELOAD, { force: true }); } catch { /* best effort */ } });
-const FAKE_OVERLAY_ENV = process.platform === 'win32' ? { NODE_OPTIONS: `--require "${FAKE_OVERLAY_PRELOAD}"` } : {};
+// NODE_OPTIONS treats a backslash as an escape, so the Windows path goes in
+// with forward slashes, which Windows accepts.
+const FAKE_OVERLAY_ENV = process.platform === 'win32'
+  ? { NODE_OPTIONS: `--require "${FAKE_OVERLAY_PRELOAD.replaceAll('\\', '/')}"` } : {};
 
 function fakeOverlay(dir, name, output) {
   const file = process.platform === 'win32' ? path.join(dir, `${name}.exe`) : path.join(dir, name);

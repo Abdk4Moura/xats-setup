@@ -39,6 +39,7 @@ import {
 } from '../lib/tunlion.mjs';
 import { TailscaleMembership, parseTailscaleMembers } from '../lib/tailscale.mjs';
 import { defaultPeerConfig, normalizePeerConfig } from '../lib/peer-config.mjs';
+import { OVERLAY_ADDRESSES, PUBLIC_ADDRESSES, LOOPBACK_TEST_ADDRESSES } from './helpers/loopback-aliases.mjs';
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const daemonEntry = path.join(repoRoot, 'daemon', 'dist', 'cli.js');
@@ -200,7 +201,19 @@ async function canBind(address) {
   } catch { return false; }
   finally { if (server.listening) await new Promise((resolve) => server.close(resolve)); }
 }
-const LOOPBACK_ALIASES = (await Promise.all(['127.0.0.2', '127.0.0.3', '127.0.0.4'].map(canBind))).every(Boolean);
+// The addresses come from one list (test/helpers/loopback-aliases.mjs), which
+// the macOS CI job also aliases.
+const LOOPBACK_ALIASES = (await Promise.all(LOOPBACK_TEST_ADDRESSES.map(canBind))).every(Boolean);
+
+// Loopback literals in this file that are never bound: 127.0.0.1 is always
+// there, and 127.0.0.9 is only membership data.
+const NOT_BOUND = new Set(['127.0.0.1', '127.0.0.9']);
+test('every loopback address the mesh tests use is in the shared alias list', () => {
+  const source = fs.readFileSync(fileURLToPath(import.meta.url), 'utf8');
+  const used = new Set([...source.matchAll(/127\.0\.\d{1,3}\.\d{1,3}(?![\d/])/g)].map((match) => match[0]));
+  const missing = [...used].filter((address) => !NOT_BOUND.has(address) && !LOOPBACK_TEST_ADDRESSES.includes(address));
+  assert.deepEqual(missing, [], 'add these to test/helpers/loopback-aliases.mjs so CI aliases them');
+});
 
 // The provider interface, with nothing behind it but a table.
 class FakeMembership extends OverlayMembership {
@@ -292,7 +305,7 @@ async function mesh(t, { provider = (self) => new FakeMembership(self), fallback
     fs.rmSync(base, { recursive: true, force: true });
   });
   const keys = { alpha: 'a'.repeat(64), beta: 'b'.repeat(64), gamma: 'c'.repeat(64) };
-  const addr = { alpha: '127.0.0.2', beta: '127.0.0.3', gamma: '127.0.0.4' };
+  const addr = OVERLAY_ADDRESSES;
   const port = await freePort('127.0.0.1');
   const devices = {};
   for (const name of ['alpha', 'beta', 'gamma']) {
@@ -541,7 +554,7 @@ test('the trust store holds no trust of its own', () => {
 test('tailscale provider end to end: whois decides who may introduce itself', { timeout: 120_000, skip: !LOOPBACK_ALIASES && 'needs 127.0.0.0/8 aliases' }, async (t) => {
   if (!fs.existsSync(daemonEntry)) return t.skip(`bundled daemon missing: ${daemonEntry}`);
   // A stubbed tailnet: alpha and beta are nodes; gamma is a node of another tailnet.
-  const nodes = { alpha: { id: 'nA', ip: '127.0.0.2' }, beta: { id: 'nB', ip: '127.0.0.3' }, gamma: { id: 'nG', ip: '127.0.0.4' } };
+  const nodes = { alpha: { id: 'nA', ip: OVERLAY_ADDRESSES.alpha }, beta: { id: 'nB', ip: OVERLAY_ADDRESSES.beta }, gamma: { id: 'nG', ip: OVERLAY_ADDRESSES.gamma } };
   const status = (self) => ({
     BackendState: 'Running',
     Self: { ID: nodes[self].id, DNSName: `${self}.tail.ts.net.`, TailscaleIPs: [nodes[self].ip], UserID: 1 },
@@ -590,7 +603,7 @@ test('setup turns the peer service on only when an overlay membership provider a
 test('when the overlay breaks, delivery moves to the fallback path by itself and status says so', { timeout: 150_000, skip: !LOOPBACK_ALIASES && 'needs 127.0.0.0/8 aliases' }, async (t) => {
   if (!fs.existsSync(daemonEntry)) return t.skip(`bundled daemon missing: ${daemonEntry}`);
   // Each device's "public" address is 127.0.1.x; its overlay address 127.0.0.x.
-  const pub = { alpha: '127.0.1.2', beta: '127.0.1.3', gamma: '127.0.1.4' };
+  const pub = PUBLIC_ADDRESSES;
   const fport = await freePort('127.0.0.1');
   const { devices } = await mesh(t, { fallback: (name) => ({ host: pub[name], port: fport, advertise: [`https://${pub[name]}:${fport}`] }) });
   const { alpha, beta } = devices;
