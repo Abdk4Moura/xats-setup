@@ -2,6 +2,7 @@ import type Database from 'better-sqlite3'
 import type { AgentsRepo } from '../storage/agents-repo.js'
 import { LocalDeliveryStore } from '../storage/local-delivery.js'
 import { localArrivalHub } from '../daemon/local-arrival.js'
+import { authorityLabel } from '../daemon/owner.js'
 
 export interface InboxMessage {
   id: string
@@ -18,6 +19,14 @@ export interface InboxMessage {
   body: string
   need_reply: boolean
   sent_at: string
+  /** Answer with send_message({ reply_to_message_id: id }); it goes here. */
+  reply_to: string | null
+  relayed_for: string | null
+  owner_status: 'verified' | 'unverified' | null
+  owner_reason: string | null
+  owner_envelope: string | null
+  /** What this message's authority is, in words: null for ordinary mail. */
+  authority: string | null
 }
 
 export interface InboxResult {
@@ -49,6 +58,7 @@ export class GetInboxService {
     const tx = this.db.transaction(() => {
       const rows = this.db.prepare(
         `SELECT m.id, m.event_id, m.from_team, m.to_team, m.from_agent_id, m.to_agent_id, m.to_role, m.subject, m.body, m.need_reply, m.sent_at,
+                m.reply_to, m.relayed_for, m.owner_status, m.owner_reason, m.owner_envelope,
                 a.role as from_role,
                 a.name as from_name,
                 a.device as from_device
@@ -60,12 +70,13 @@ export class GetInboxService {
           ORDER BY m.event_id ASC
           LIMIT ?`
       ).all(callerTeam, effectiveSince, args.caller, callerRole ?? '__none__', limit + 1) as Array<
-        Omit<InboxMessage, 'need_reply'> & { need_reply: number }
+        Omit<InboxMessage, 'need_reply' | 'authority'> & { need_reply: number }
       >
       const has_more = rows.length > limit
       const trimmed = (has_more ? rows.slice(0, limit) : rows).map(row => ({
         ...row,
         need_reply: row.need_reply === 1,
+        authority: authorityLabel(row),
       }))
       const last_event_id = trimmed.length > 0 ? trimmed[trimmed.length - 1].event_id : effectiveSince
       if (implicit && last_event_id > storedCursor) {

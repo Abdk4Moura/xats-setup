@@ -16,6 +16,8 @@ export const criticalTests = [
   'default hook and mod deliver through the real daemon without a feature flag',
   'native ListAgents preserves core rows and adds explicitly attributed xats peers',
   'a selected native owner that dies cannot fall back to another submission path',
+  'forged owner signatures are refused and never reach a mailbox',
+  'a relay cannot upgrade a message to owner: unsigned stays unverified, re-aimed, altered or replayed signatures are refused',
 ];
 
 export function assertCoverage(log, { files, platform = process.platform }) {

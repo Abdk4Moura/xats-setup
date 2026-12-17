@@ -10,6 +10,7 @@ import { recordInitialDeliveryStatuses } from './delivery-status.js'
 import { resolveAgentAddress, type AddressCandidate } from '../storage/agent-ref.js'
 import { LocalDeliveryStore } from '../storage/local-delivery.js'
 import { localArrivalHub } from '../daemon/local-arrival.js'
+import { decideOwner, readOwnerChannel, setOwnerChannel, OWNER_ALIAS, type OwnerFields } from '../daemon/owner.js'
 export type { AutoPokeFn, AutoPokeSkipReason } from './auto-poke-fanout.js'
 
 export type SendMessageDeps = FanoutDeps
@@ -23,6 +24,12 @@ export interface SendInput {
   body: string
   auto_poke?: boolean
   need_reply?: boolean
+  /** The sender carries the owner's words (see daemon/owner.ts). */
+  relay_owner?: boolean
+  /** The owner's signed envelope for this exact message and recipient. */
+  owner_envelope?: string
+  /** Answer this message: go to its reply_to (or its sender). Replaces to_*. */
+  reply_to_message_id?: string
 }
 
 interface SuccessResult {
@@ -36,6 +43,12 @@ interface SuccessResult {
   /** Stored for a recipient past the reachability window; no wake attempted. */
   queued_unreachable?: boolean
   unreachable_seconds?: number
+  /** Set when the message carries (or claims) the owner's authority. */
+  owner_status?: 'verified' | 'unverified'
+  owner_reason?: string
+  /** Where the message went when it was addressed to @owner or as a reply. */
+  routed_to?: string
+  owner_channel_verified?: boolean
 }
 
 export type SendResult =
@@ -46,6 +59,9 @@ export type SendResult =
   | { error: 'invalid_to_agent_name' }
   | { error: 'ambiguous_address'; candidates: AddressCandidate[] }
   | { error: 'ref_not_found'; candidates: AddressCandidate[] }
+  | { error: 'owner_signature_refused'; reason: string }
+  | { error: 'owner_unreachable'; detail: string }
+  | { error: 'unknown_message' }
 
 interface RecipientPokeRow {
   agent_id: string
@@ -121,6 +137,39 @@ export class SendMessageService {
   }
 
   /**
+   * Turn the two indirect addresses into a plain name: "@owner" goes to the
+   * session that relays the owner now, and a reply goes to the answered
+   * message's reply_to (or its sender). One place, so both stay consistent.
+   */
+  private redirect(input: SendInput, fromRow: { agent_id: string; team: string }):
+    | { input: SendInput; routed_to?: string; owner_channel_verified?: boolean }
+    | SendResult {
+    if (input.reply_to_message_id) {
+      if (input.to_agent_id || input.to_agent_name) return { error: 'ambiguous_recipient' }
+      const msg = this.db.prepare(
+        `SELECT m.reply_to, m.from_team, a.name, a.device FROM messages m
+           LEFT JOIN agents a ON a.agent_id = m.from_agent_id
+          WHERE m.id = ? AND m.to_agent_id = ?`
+      ).get(input.reply_to_message_id, fromRow.agent_id) as
+        { reply_to: string | null; from_team: string; name: string | null; device: string | null } | undefined
+      if (!msg) return { error: 'unknown_message' }
+      const target = msg.reply_to ?? (msg.name && msg.device ? `${msg.name}:${msg.device}` : null)
+      if (!target) return { error: 'unknown_recipient' }
+      return { input: { ...input, to_agent_name: target, to_team: msg.from_team }, routed_to: target }
+    }
+    if (input.to_agent_name === OWNER_ALIAS) {
+      const channel = readOwnerChannel(this.db)
+      if (!channel) return { error: 'owner_unreachable', detail: 'no session relays the owner on this bus; nothing has arrived through one and no session declared it (owner_channel relay)' }
+      return {
+        input: { ...input, to_agent_name: channel.relay, to_team: channel.team },
+        routed_to: channel.relay,
+        owner_channel_verified: channel.verified,
+      }
+    }
+    return { input }
+  }
+
+  /**
    * Who a send would reach, without sending. The single resolution rule for
    * send_message, send_message_by_id and send_fanout.
    */
@@ -148,7 +197,17 @@ export class SendMessageService {
     return { agent_id: resolvedId, fromTeam, toTeam }
   }
 
-  async send(input: SendInput): Promise<SendResult> {
+  async send(original: SendInput): Promise<SendResult> {
+    const fromRow = this.agents.findById(original.from)
+    if (!fromRow) return { error: 'unknown_recipient' }
+    const redirected = this.redirect(original, fromRow)
+    if ('error' in redirected) return redirected
+    const input = (redirected as { input: SendInput }).input
+    const routing = {
+      ...((redirected as { routed_to?: string }).routed_to ? { routed_to: (redirected as { routed_to: string }).routed_to } : {}),
+      ...((redirected as { owner_channel_verified?: boolean }).owner_channel_verified !== undefined
+        ? { owner_channel_verified: (redirected as { owner_channel_verified: boolean }).owner_channel_verified } : {}),
+    }
     const target = this.resolveRecipient(input)
     if ('error' in target) return target
     const { fromTeam, toTeam } = target
@@ -161,12 +220,30 @@ export class SendMessageService {
          tmux_pane_id,
          delivery_kind,
          delivery_payload,
-         last_seen_at
+         last_seen_at,
+         name,
+         device
        FROM agents
        WHERE agent_id=?`
     )
-      .get(resolvedId) as RecipientLookupRow & { last_seen_at: string } | undefined
+      .get(resolvedId) as RecipientLookupRow & { last_seen_at: string; name: string; device: string } | undefined
     if (!rcpt || rcpt.team !== toTeam) return { error: 'unknown_recipient' }
+
+    const owner = decideOwner(this.db, {
+      envelope: input.owner_envelope,
+      relayOwner: input.relay_owner,
+      sender: { name: fromRow.name, device: fromRow.device, team: fromRow.team, role: fromRow.role },
+      recipient: { name: rcpt.name, device: rcpt.device, team: rcpt.team },
+      subject: input.subject ?? null,
+      body: input.body,
+    })
+    if ('error' in owner) return owner
+    const ownerFields = owner.ok
+    const ownerResult = {
+      ...routing,
+      ...(ownerFields.owner_status ? { owner_status: ownerFields.owner_status } : {}),
+      ...(ownerFields.owner_reason ? { owner_reason: ownerFields.owner_reason } : {}),
+    }
 
     // Reachability does not decide whether mail exists: the mailbox is durable.
     // It only decides whether a wake can be attempted now. A recipient past the
@@ -185,11 +262,20 @@ export class SendMessageService {
     }
 
     const localOwner = new LocalDeliveryStore(this.db).hasLiveLease(rcpt.agent_id)
-    const baseResult = this.insert({ fromTeam, toTeam, from: input.from, toAgentId: rcpt.agent_id, input, localOwner })
+    const baseResult = this.insert({ fromTeam, toTeam, from: input.from, toAgentId: rcpt.agent_id, input, localOwner, owner: ownerFields })
+    // A message carrying the owner's words says where the owner can be reached.
+    if (ownerFields.relayed_for === 'owner' && ownerFields.reply_to) {
+      setOwnerChannel(this.db, {
+        team: toTeam, relay: ownerFields.reply_to,
+        verified: ownerFields.owner_status === 'verified', source: `message:${baseResult.message_id}`,
+      })
+    }
     // Wake only after the message and intent transaction commits.
     localArrivalHub(this.db).publish()
 
-    // Wake file for claude-job agents: write .xats-wake so the Monitor fires
+    // Background jobs are woken by the xats mod, which finds the job identity
+    // through CLAUDE_JOB_DIR like any session. The wake file stays for jobs
+    // started before that mod, and costs nothing.
     const delivery = parseDeliveryRow(rcpt)
     if (delivery.kind === 'claude-job' && delivery.job_dir) {
       try {
@@ -207,7 +293,7 @@ export class SendMessageService {
         delivered: new Set(),
         skipped: [{ agent_id: rcpt.agent_id, reason: 'queued_unreachable' }],
       })
-      return { ...baseResult, poked: false, retry_scheduled: false, queued_unreachable: true, unreachable_seconds: unreachableSeconds }
+      return { ...baseResult, ...ownerResult, poked: false, retry_scheduled: false, queued_unreachable: true, unreachable_seconds: unreachableSeconds }
     }
 
     const autoPokeEnabled = input.auto_poke !== false
@@ -219,7 +305,7 @@ export class SendMessageService {
         skipped: [],
         autoPokeDisabled: true,
       })
-      return { ...baseResult, poked: false, retry_scheduled: false }
+      return { ...baseResult, ...ownerResult, poked: false, retry_scheduled: false }
     }
 
     const envelope = await runFanoutWithRetry({
@@ -236,12 +322,13 @@ export class SendMessageService {
       message_id: baseResult.message_id,
       event_id: baseResult.event_id,
       recipients: baseResult.recipients,
+      ...ownerResult,
       ...envelope
     }
   }
 
   private insert(args: {
-    fromTeam: string; toTeam: string; from: string; toAgentId: string; input: SendInput; localOwner: boolean
+    fromTeam: string; toTeam: string; from: string; toAgentId: string; input: SendInput; localOwner: boolean; owner: OwnerFields
   }): { message_id: string; event_id: number; recipients: string[]; sent_at: string } {
     const tx = this.db.transaction(() => {
       const needReply = args.input.need_reply !== false ? 1 : 0
@@ -257,11 +344,13 @@ export class SendMessageService {
       const sent_at = new Date().toISOString()
       const id = randomUUID()
       this.db.prepare(
-        `INSERT INTO messages (id, event_id, from_team, to_team, from_agent_id, to_agent_id, to_role, subject, body, need_reply, sent_at)
-         VALUES (?,?,?,?,?,?,?,?,?,?,?)`
+        `INSERT INTO messages (id, event_id, from_team, to_team, from_agent_id, to_agent_id, to_role, subject, body, need_reply, sent_at,
+                               reply_to, relayed_for, owner_envelope, owner_status, owner_reason)
+         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`
       ).run(id, event_id, args.fromTeam, args.toTeam, args.from,
         args.toAgentId,
-        null, args.input.subject ?? null, args.input.body, needReply, sent_at)
+        null, args.input.subject ?? null, args.input.body, needReply, sent_at,
+        args.owner.reply_to, args.owner.relayed_for, args.owner.owner_envelope, args.owner.owner_status, args.owner.owner_reason)
       // Exactly one owner: a live local lease owns delivery for this generation,
       // whether or not auto-poke (a tmux wake) is enabled. Without a lease the
       // polling path owns it and no outbox row exists, so both can never act.
