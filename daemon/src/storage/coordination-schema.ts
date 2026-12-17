@@ -19,7 +19,12 @@ const DDL = [
     links TEXT NOT NULL DEFAULT '[]',
     fields TEXT,
     created_at TEXT NOT NULL,
-    updated_at TEXT NOT NULL
+    updated_at TEXT NOT NULL,
+    version INTEGER NOT NULL DEFAULT 1,
+    -- NULL: this daemon owns the task. Otherwise the device label of the peer
+    -- that owns it: the row is a read-only copy kept for the local assignee.
+    origin_device TEXT,
+    copy_history TEXT
   )`,
   `CREATE INDEX IF NOT EXISTS idx_xats_tasks_team_state ON xats_tasks(team, state)`,
   `CREATE INDEX IF NOT EXISTS idx_xats_tasks_owner ON xats_tasks(owner_agent_id)`,
@@ -58,4 +63,8 @@ export function initCoordinationSchema(db: Database.Database): void {
   for (const sql of DDL) db.exec(sql)
   const cols = new Set((db.prepare('PRAGMA table_info(messages)').all() as { name: string }[]).map(c => c.name))
   if (!cols.has('fields')) db.exec('ALTER TABLE messages ADD COLUMN fields TEXT')
+  const taskCols = new Set((db.prepare('PRAGMA table_info(xats_tasks)').all() as { name: string }[]).map(c => c.name))
+  if (!taskCols.has('version')) db.exec('ALTER TABLE xats_tasks ADD COLUMN version INTEGER NOT NULL DEFAULT 1')
+  if (!taskCols.has('origin_device')) db.exec('ALTER TABLE xats_tasks ADD COLUMN origin_device TEXT')
+  if (!taskCols.has('copy_history')) db.exec('ALTER TABLE xats_tasks ADD COLUMN copy_history TEXT')
 }

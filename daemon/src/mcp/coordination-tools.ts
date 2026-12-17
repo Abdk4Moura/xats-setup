@@ -72,7 +72,7 @@ export function registerCoordinationTools(server: McpServer, deps: CoordinationT
       description: [
         'Change a task you own or are assigned: state, note (kept in its history), add_links, fields (merged). Only the owner reassigns (assignee, or null to unassign).',
         'The other party is sent a notice on a state change unless notify is false.',
-        'A task lives on its owner\'s daemon: an assignee on another device reports progress by sending the owner a message with fields { task_id, task_state } instead.',
+        'A task lives on its owner\'s daemon. An assignee on another device has a read-only copy (it shows owned_on) for get_task and list_tasks; it reports progress by sending the owner a message with fields { task_id, task_state }.',
       ].join(' '),
       inputSchema: z.object({
         task_id: z.string().min(1),

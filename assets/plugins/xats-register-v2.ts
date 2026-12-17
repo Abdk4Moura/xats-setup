@@ -63,10 +63,14 @@ async function jsonRequest(url: string, init?: RequestInit): Promise<any> {
   if (!response.ok) throw Object.assign(new Error(data?.error || `HTTP ${response.status}`), { status: response.status, data })
   return data
 }
-// Busy/idle and the last tool call, for the daemon's activity view. OpenCode
-// reports a session's status (busy, idle, retry) and fires before each tool.
-// A hint only: a short timeout, and no failure reaches the host.
+// Busy/idle and the last tool call, for the daemon's activity view. A hint
+// only: a short timeout, and no failure reaches the host.
+// OpenCode 2.x reports a turn as an execution and a tool call as
+// session.tool.input.started; checked against 2.2.7, which emits no
+// session.status or session.idle on the feed (kept for other 2.x builds).
 function activityFromEvent(type: string, props: any): "busy" | "idle" | null {
+  if (type === "session.execution.started") return "busy"
+  if (type === "session.execution.succeeded" || type === "session.execution.failed" || type === "session.execution.interrupted") return "idle"
   if (type === "session.idle") return "idle"
   if (type === "session.status") {
     const status = props?.status?.type ?? props?.status
@@ -292,10 +296,16 @@ export default Plugin.define({
             }
             continue
           }
+          // Activity under the identity this session has (registering it first
+          // if this is the first event seen for it), without holding the feed.
           const props = (event as any).data ?? (event as any).properties
           const activity = activityFromEvent(event.type, props)
-          const activityState = typeof sid === "string" ? agents.get(sid) : undefined
-          if (activity && activityState) postActivity(XATS_BASE, activityState.agentID, { state: activity })
+          const tool = event.type === "session.tool.input.started" && typeof props?.name === "string" ? props.name : undefined
+          if ((activity || tool) && typeof sid === "string" && await belongsToLocation(sid, event)) {
+            void ensureSession(sid).then((state) => {
+              if (state) postActivity(XATS_BASE, state.agentID, tool ? { state: "busy", tool } : { state: activity! })
+            }).catch(() => {})
+          }
           // `session.list` is not exposed by the v2.0 Promise plugin API. Observe
           // creation and activity events so resumed sessions are registered too.
           if (typeof sid === "string" && await belongsToLocation(sid, event)) void ensureSession(sid)

@@ -50,11 +50,11 @@ async function startDaemon(dir, port) {
   };
 }
 
-async function agent(base, name) {
+async function agent(base, name, role) {
   const client = new Client({ name: `coord-${name}`, version: '1.0.0' });
   await client.connect(new StreamableHTTPClientTransport(new URL(`${base}/mcp`)));
   const call = async (tool, args = {}) => JSON.parse((await client.callTool({ name: tool, arguments: args })).content[0].text);
-  const reg = await call('register_agent', { name, team: 'default', agent_type: 'custom', agent_type_name: 'coord-test' });
+  const reg = await call('register_agent', { name, team: 'default', agent_type: 'custom', agent_type_name: 'coord-test', ...(role ? { role } : {}) });
   assert.equal(reg.name, name, `register ${name}: ${JSON.stringify(reg)}`);
   return { id: reg.agent_id, call, close: () => client.close() };
 }
@@ -107,6 +107,20 @@ test('tasks, read receipts, activity and typed fields', { timeout: 120_000 }, as
     assert.equal((await carol.call('find_messages', { fields: { pr: 41 } })).messages.length, 0);
   });
 
+  await t.test('find_messages received includes mail sent to the caller\'s role, as get_inbox does', async () => {
+    const dave = await agent(base, 'dave', 'reviewer');
+    closers.push(dave.close);
+    const sent = await alice.call('broadcast_to_role', { to_role: 'reviewer', body: 'role mail' });
+    assert.ok(sent.message_id ?? sent.event_id, JSON.stringify(sent));
+    const found = await dave.call('find_messages', { direction: 'received' });
+    const hit = found.messages.find((m) => m.body === 'role mail');
+    assert.ok(hit, JSON.stringify(found));
+    assert.equal(hit.to_role, 'reviewer');
+    assert.equal(hit.direction, 'received');
+    assert.ok((await dave.call('find_messages', {})).messages.some((m) => m.body === 'role mail'), 'any includes it too');
+    assert.ok(!(await carol.call('find_messages', { direction: 'received' })).messages.some((m) => m.body === 'role mail'), 'another role does not see it');
+  });
+
   await t.test('read receipts: only the recipient\'s own implicit get_inbox marks read', async () => {
     const sent = await alice.call('send_message', { to_agent_name: 'bob', body: 'did you read this?' });
     let status = await alice.call('get_delivery_status', { message_id: sent.message_id });
@@ -153,6 +167,8 @@ test('tasks, read receipts, activity and typed fields', { timeout: 120_000 }, as
     let row = (await alice.call('list_agents', { verbose: true })).agents.find((a) => a.agent_id === bob.id);
     assert.equal(row.activity.state, 'busy');
     assert.equal(row.activity.last_tool, 'Edit');
+    const line = (await alice.call('list_agents')).agents.find((l) => l.startsWith('bob '));
+    assert.match(line, /busy, Edit \d+s ago\)$/, 'the compact line carries activity too');
     await post(base, '/api/activity', { agent_id: bob.id, source: 'claude-mod', state: 'idle' });
     row = (await alice.call('list_agents', { verbose: true })).agents.find((a) => a.agent_id === bob.id);
     assert.equal(row.activity.state, 'idle');

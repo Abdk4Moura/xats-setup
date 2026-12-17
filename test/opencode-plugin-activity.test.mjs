@@ -70,3 +70,71 @@ test('opencode plugin reports busy, idle and tool calls', async (t) => {
   await new Promise((r) => setTimeout(r, 100));
   assert.equal(activity.length, 3);
 });
+
+// The v2 plugin reads the host's event feed. The event names here are the ones
+// a real opencode 2.2.7 server emitted for a prompt with one tool call
+// (session.execution.started, session.tool.input.started, session.execution.succeeded);
+// it emitted no session.status or session.idle.
+test('opencode v2 plugin maps the 2.x event feed to busy, tool and idle', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'xats-plugin-v2-activity-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const hostDir = path.join(root, 'node_modules', '@opencode', 'plugin');
+  fs.mkdirSync(hostDir, { recursive: true });
+  fs.writeFileSync(path.join(hostDir, 'package.json'), JSON.stringify({ name: '@opencode/plugin', type: 'module', main: 'index.mjs' }));
+  fs.writeFileSync(path.join(hostDir, 'index.mjs'), 'export const Plugin = { define: (def) => def };\n');
+  const out = await esbuild.build({ entryPoints: [path.join(repo, 'assets', 'plugins', 'xats-register-v2.ts')], bundle: true, format: 'esm', platform: 'node',
+    external: ['@opencode/plugin', 'bun:sqlite'], write: false, logLevel: 'silent' });
+  const built = path.join(root, 'plugin-v2.mjs');
+  fs.writeFileSync(built, out.outputFiles[0].text);
+
+  const activity = [];
+  let registrations = 0;
+  const server = http.createServer((req, res) => {
+    let raw = '';
+    req.on('data', (c) => { raw += c; });
+    req.on('end', () => {
+      const body = raw ? JSON.parse(raw) : {};
+      res.writeHead(200, { 'content-type': 'application/json' });
+      if (req.url === '/api/register') { registrations += 1; return res.end(JSON.stringify({ agent_id: `v2-agent-${registrations}`, name: body.name })); }
+      if (req.url === '/api/activity') { activity.push(body); return res.end('{"ok":true}'); }
+      if (req.url.startsWith('/api/agents')) return res.end('{"agents":[]}');
+      res.end('{"ok":true}');
+    });
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => { server.closeAllConnections?.(); return new Promise((resolve) => server.close(resolve)); });
+  process.env.XATS_BASE_URL = `http://127.0.0.1:${server.address().port}`;
+
+  const directory = root;
+  const feed = [
+    { type: 'session.execution.started', data: { sessionID: 'ses_v2' } },
+    { type: 'session.tool.input.started', data: { sessionID: 'ses_v2', assistantMessageID: 'm1', id: 'c1', name: 'execute' } },
+    { type: 'session.text.started', data: { sessionID: 'ses_v2' } },
+    { type: 'session.execution.succeeded', data: { sessionID: 'ses_v2' } },
+  ];
+  let release;
+  const drained = new Promise((resolve) => { release = resolve; });
+  const ctx = {
+    location: { directory },
+    session: { get: async () => ({ data: { location: { directory } } }), synthetic: async () => ({}) },
+    tool: { transform: async () => {} },
+    event: {
+      async *subscribe({ signal }) {
+        for (const event of feed) { yield event; await new Promise((r) => setTimeout(r, 30)); }
+        release();
+        await new Promise((resolve) => signal.addEventListener('abort', resolve, { once: true }));
+      },
+    },
+  };
+  const plugin = (await import(pathToFileURL(built).href)).default;
+  const dispose = await plugin.setup(ctx);
+  t.after(() => dispose?.());
+  await drained;
+  for (let i = 0; i < 100 && activity.length < 3; i += 1) await new Promise((r) => setTimeout(r, 20));
+  assert.deepEqual(activity.map(({ state, tool }) => ({ state, tool })), [
+    { state: 'busy', tool: undefined },
+    { state: 'busy', tool: 'execute' },
+    { state: 'idle', tool: undefined },
+  ]);
+  assert.ok(activity.every((a) => a.agent_id === 'v2-agent-1' && a.source === 'opencode-plugin'));
+});

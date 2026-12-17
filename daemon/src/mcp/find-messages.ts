@@ -12,6 +12,8 @@ export interface FoundMessage {
   to_agent_id: string | null
   to_name: string | null
   to_device: string | null
+  /** Set for mail sent to a role (broadcast_to_role) rather than one agent. */
+  to_role: string | null
   subject: string | null
   body: string
   fields: MessageFields | null
@@ -29,15 +31,21 @@ export function findMessages(db: Database.Database, caller: string, input: {
 }): { messages: FoundMessage[] } | { error: string; detail?: string } {
   const parsed = parseFields(input.fields)
   if ('error' in parsed) return parsed
+  const me = db.prepare('SELECT team, role FROM agents WHERE agent_id=?').get(caller) as { team: string; role: string } | undefined
+  if (!me) return { messages: [] }
   const direction = input.direction ?? 'any'
+  // Received is what get_inbox would return: addressed to the caller, or to
+  // the caller's role in its team (broadcast_to_role).
+  const received = '(m.to_agent_id = ? OR (m.to_agent_id IS NULL AND m.to_role = ? AND m.to_team = ?))'
+  const receivedParams = [caller, me.role, me.team]
   const who = direction === 'sent' ? 'm.from_agent_id = ?'
-    : direction === 'received' ? 'm.to_agent_id = ?'
-      : '(m.from_agent_id = ? OR m.to_agent_id = ?)'
-  const whoParams = direction === 'any' ? [caller, caller] : [caller]
+    : direction === 'received' ? received
+      : `(m.from_agent_id = ? OR ${received})`
+  const whoParams = direction === 'sent' ? [caller] : direction === 'received' ? receivedParams : [caller, ...receivedParams]
   const match = fieldsWhere('m.fields', parsed.ok)
   const limit = Math.min(Math.max(input.limit ?? 50, 1), 200)
   const rows = db.prepare(
-    `SELECT m.id, m.event_id, m.from_agent_id, m.to_agent_id, m.subject, m.body, m.fields, m.sent_at,
+    `SELECT m.id, m.event_id, m.from_agent_id, m.to_agent_id, m.to_role, m.subject, m.body, m.fields, m.sent_at,
             f.name AS from_name, f.device AS from_device, t.name AS to_name, t.device AS to_device
        FROM messages m
        LEFT JOIN agents f ON f.agent_id = m.from_agent_id

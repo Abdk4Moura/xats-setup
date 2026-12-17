@@ -20,6 +20,7 @@ import { mountLocalDeliveryApi } from './local-delivery-api.js'
 import { normalizePurpose } from '../lib/purpose.js'
 import { readOwnerChannel } from './owner.js'
 import { readStatus, recordActivity, recordPeerRead } from '../storage/coordination.js'
+import { applyTaskCopies, exportTaskCopies } from '../mcp/tasks.js'
 
 // Loopback-only, sessionless REST lifeboat. It reuses the SAME service layer as
 // the MCP tools (SendMessageService / GetInboxService / listAgentsForTeam) and
@@ -263,6 +264,17 @@ const peerReadBodySchema = z.object({
   message_id: z.string().min(1),
   read_at: z.string().min(1),
   reader_ids: z.array(z.string().min(1)).max(4000),
+}).strict()
+
+const deviceLabel = z.string().regex(/^[a-z0-9_-]{1,64}$/)
+
+const taskExportBodySchema = z.object({ device: deviceLabel }).strict()
+
+const taskCopiesBodySchema = z.object({
+  device: deviceLabel,
+  copies: z.array(z.unknown()).max(500).optional(),
+  removals: z.array(z.string()).max(500).optional(),
+  drop_all: z.boolean().optional(),
 }).strict()
 
 const identityQuerySchema = z.object({
@@ -541,6 +553,20 @@ export function mountRestApi(
     const parsed = readStatusBodySchema.safeParse(req.body)
     if (!parsed.success) return reply.code(400).send({ error: 'invalid_request' })
     return reply.send({ reads: readStatus(ctx.db, parsed.data.message_ids) })
+  })
+  // For the peer bridge: the tasks this daemon owns that are assigned to the
+  // agents of one peer device, so the bridge can keep their copies there.
+  app.post('/api/tasks/export', async (req, reply) => {
+    const parsed = taskExportBodySchema.safeParse(req.body)
+    if (!parsed.success || parsed.data.device === ctx.localDevice) return reply.code(400).send({ error: 'invalid_request' })
+    return reply.send({ copies: exportTaskCopies(ctx.db, parsed.data.device) })
+  })
+  // For the peer bridge: the read-only copies a peer owns, for this side's
+  // assignees. `device` is the label the bridge gave the authenticated peer.
+  app.post('/api/tasks/copies', async (req, reply) => {
+    const parsed = taskCopiesBodySchema.safeParse(req.body)
+    if (!parsed.success || parsed.data.device === ctx.localDevice) return reply.code(400).send({ error: 'invalid_request' })
+    return reply.send(applyTaskCopies(ctx.db, { ...parsed.data, localDevice: ctx.localDevice }))
   })
   // For the peer bridge: a peer reports its agent read a message sent here to
   // that agent's mirror. reader_ids are the mirrors of that peer's agents.

@@ -231,4 +231,77 @@ test('peer federation carries read receipts, activity, typed fields and task rep
     assert.equal(last.actor.agent_id, bobAtA.agent_id);
     assert.ok(last.via_message_id);
   });
+
+  await t.test('the assignee\'s device keeps a read-only copy of its task, refreshed on every change', async () => {
+    const erin = await mcpAgent(daemonB.port, 'erin');
+    closers.push(erin.close);
+    await waitFor(async () => {
+      await sync();
+      return (await ok(daemonA.port, 'GET', '/api/agents/all')).agents.some((a) => a.name === 'erin' && a.device === 'beta');
+    });
+    const copyOf = (taskId, pred) => waitFor(async () => {
+      const got = await erin.call('get_task', { task_id: taskId });
+      return got.task_id && pred(got) ? got : null;
+    }, 5_000);
+
+    // Created on alpha; on beta without a sync tick (the bridge wakes on the change).
+    const task = await alice.call('create_task', { title: 'copy me', body: 'details', assignee: 'erin:beta', links: ['https://example.com/1'], fields: { branch: 'w1/copy' } });
+    const copy = await copyOf(task.task_id, () => true);
+    assert.equal(copy.owned_on, 'alpha');
+    assert.equal(copy.owner.name, 'alice');
+    assert.equal(copy.owner.device, 'alpha');
+    assert.equal(copy.assignee.agent_id, erin.id);
+    assert.equal(copy.title, 'copy me');
+    assert.deepEqual(copy.links, ['https://example.com/1']);
+    assert.deepEqual(copy.fields, { branch: 'w1/copy' });
+    assert.equal(copy.version, task.version);
+    assert.ok((await erin.call('list_tasks', {})).tasks.some((x) => x.task_id === task.task_id), 'list_tasks on the assignee device shows it');
+
+    // An owner change reaches the copy, history included.
+    await alice.call('update_task', { task_id: task.task_id, state: 'blocked', note: 'waiting on CI', notify: false });
+    const blocked = await copyOf(task.task_id, (c) => c.state === 'blocked');
+    assert.equal(blocked.history.at(-1).note, 'waiting on CI');
+    assert.equal(blocked.history.at(-1).actor.name, 'alice');
+
+    // The copy takes no write; the hint names the message path.
+    const refused = await erin.call('update_task', { task_id: task.task_id, state: 'done' });
+    assert.equal(refused.error, 'task_is_a_copy');
+    assert.equal(refused.owned_on, 'alpha');
+    assert.match(refused.hint, /task_state/);
+    // A task report sent from beta does not touch beta's copy, it changes the
+    // owned task on alpha, and the copy follows.
+    const report = await erin.call('send_message', { to_agent_name: 'alice:alpha', body: 'picking it up', fields: { task_id: task.task_id, task_state: 'working' } });
+    assert.equal(report.task_update, undefined, 'beta holds only a copy');
+    await waitFor(async () => (await alice.call('get_task', { task_id: task.task_id })).state === 'working', 10_000);
+    await copyOf(task.task_id, (c) => c.state === 'working');
+
+    // Reassigned away from beta: the copy goes.
+    await alice.call('update_task', { task_id: task.task_id, assignee: 'carol', notify: false });
+    await waitFor(async () => (await erin.call('get_task', { task_id: task.task_id })).error === 'unknown_task', 5_000);
+
+    // A side that cannot be dialled from alpha: beta collects the copy on its pull.
+    const original = peerA.federation.pushTaskCopies.bind(peerA.federation);
+    peerA.federation.pushTaskCopies = async () => 0;
+    try {
+      const pulled = await alice.call('create_task', { title: 'pulled copy', assignee: 'erin:beta', notify: false });
+      await delay(300);
+      assert.equal((await erin.call('get_task', { task_id: pulled.task_id })).error, 'unknown_task', 'not pushed');
+      await peerB.federation.syncOnce();
+      const got = await erin.call('get_task', { task_id: pulled.task_id });
+      assert.equal(got.title, 'pulled copy');
+      assert.equal(peerA.federation.ledger.taskCopyVersions(peerB.federation.identity.deviceId).get(pulled.task_id), got.version, 'acked on the pull');
+    } finally {
+      peerA.federation.pushTaskCopies = original;
+    }
+
+    // A peer cannot overwrite a task this side owns, or plant one owned by an agent that is not its own.
+    const owned = await alice.call('create_task', { title: 'mine', assignee: 'carol', notify: false });
+    const forged = await peerA.federation.acceptTaskCopies({ copies: [
+      { ...copy, task_id: owned.task_id, title: 'hijacked', version: 999, owner: { name: 'bob' }, assignee: { name: 'carol' } },
+      { ...copy, task_id: 't_0000000000ff', version: 1, owner: { name: 'alice' }, assignee: { name: 'carol' } },
+    ] }, { deviceId: peerB.federation.identity.deviceId });
+    assert.deepEqual(forged.copies.map((c) => c.outcome), ['refused', 'unmapped']);
+    assert.equal((await alice.call('get_task', { task_id: owned.task_id })).title, 'mine');
+    assert.equal((await alice.call('get_task', { task_id: 't_0000000000ff' })).error, 'unknown_task');
+  });
 });
