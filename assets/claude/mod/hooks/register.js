@@ -1419,21 +1419,43 @@ async function idleWake($, now = Date.now()) {
     const base = await baseUrl($);
     const cursor = await readMailboxCursor($, base);
     if (cursor === null) return "no-cursor";
-    const data = await readJson($,
-      // unread=1: mail the host already delivered into this session is read.
-      `${base}/api/inbox?team=${encodeURIComponent(team)}&name=${encodeURIComponent(agentName)}&since_event_id=${cursor}&unread=1`);
-    const unread = (Array.isArray(data.messages) ? data.messages : []).filter((m) => m && m.from_agent_id !== agentId);
+    // unread=1: mail the host already delivered into this session is read.
+    const unreadSince = async (since) => {
+      const page = await readJson($,
+        `${base}/api/inbox?team=${encodeURIComponent(team)}&name=${encodeURIComponent(agentName)}&since_event_id=${since}&unread=1`);
+      return { more: page.has_more === true,
+        list: (Array.isArray(page.messages) ? page.messages : []).filter((m) => m && m.from_agent_id !== agentId) };
+    };
+    let { list: unread, more } = await unreadSince(cursor);
     if (!unread.length) return "none";
+    // The inbox returns the oldest unread first, one page at a time. With a
+    // backlog larger than a page, that page is the same old mail on every
+    // check, so newer mail must be looked for past the last notice; otherwise
+    // it never wakes the session (build-1, 2026-12-17).
+    if (more && idleWakeTop > cursor && unread.every((m) => idleWakeSeen.has(Number(m.event_id)))) {
+      ({ list: unread } = await unreadSince(idleWakeTop));
+      if (!unread.length) return "woken";
+      more = true;
+    }
     // Fresh mail belongs to the per-message path; only mail that waited is ours.
     const oldest = Date.parse(unread[0].sent_at);
     if (Number.isFinite(oldest) && now - oldest < IDLE_UNREAD_GRACE_MS) return "fresh";
     const top = Math.max(...unread.map((m) => Number(m.event_id) || 0));
     // Only mail that was not in an earlier notice wakes the session again.
     if (unread.every((m) => idleWakeSeen.has(Number(m.event_id)))) return "woken";
-    const stage = classifySubmitResult(await $.prompt.submit({ text: idleWakeText(unread, data.has_more === true) }));
+    const stage = classifySubmitResult(await $.prompt.submit({ text: idleWakeText(unread, more) }));
     idleWakeLast = `${new Date(now).toISOString()} ${unread.length} unread, ${stage}`;
     if (stage === "busy") return "busy";
-    idleWakeTop = top;
+    // "and N+ more" stands for the whole backlog behind this page: find its
+    // newest event, so only mail after it wakes the session again.
+    let through = top;
+    for (let page = 0; more && page < 200; page += 1) {
+      const rest = await unreadSince(through);
+      if (!rest.list.length) break;
+      through = Math.max(through, ...rest.list.map((m) => Number(m.event_id) || 0));
+      if (!rest.more) break;
+    }
+    idleWakeTop = through;
     idleWakeAt = now;
     for (const m of unread) idleWakeSeen.add(Number(m.event_id));
     idleWakes += 1;

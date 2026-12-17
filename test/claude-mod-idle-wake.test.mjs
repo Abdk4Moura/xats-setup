@@ -179,3 +179,61 @@ test('a session reads its inbox and the idle notice no longer lists that mail; a
   assert.deepEqual(again.data.messages, [], 'nothing is handed over twice')
   assert.equal(submits.length, 1)
 })
+
+// build-1, 2026-12-17: a session with more unread mail than one inbox page
+// (its old receipts dropped) was woken once, then never again. The inbox hands
+// out the oldest unread first, so every later check saw the same page, all of
+// it already listed, and new mail behind that page never woke the session.
+test('with a backlog larger than a page, newer mail still wakes an idle session, once', { skip: !deps, timeout: 60000 }, async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'xats-idle-page-'))
+  fs.symlinkSync(path.join(root, 'node_modules'), path.join(dir, 'node_modules'), 'junction')
+  const bundle = path.join(dir, 'server.mjs')
+  buildSync({ stdin: { contents: `export { buildServer } from './daemon/src/daemon/server.ts';`, resolveDir: root, loader: 'ts' },
+    outfile: bundle, bundle: true, platform: 'node', format: 'esm', packages: 'external', logLevel: 'silent' })
+  const { buildServer } = await import(pathToFileURL(bundle).href)
+  const app = await buildServer({ dbPath: path.join(dir, 'data.db'), localDevice: 'local-test' })
+  const base = await app.listen({ port: 0, host: '127.0.0.1' })
+  mod.reset()
+  t.after(async () => { mod.reset(); await app.close(); fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }) })
+  const post = async (url, body) => {
+    const res = await fetch(base + url, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) })
+    return { status: res.status, data: await res.json() }
+  }
+  const me = await post('/api/register', { name: 'claude-fresh', team: 'default', agent_type: 'claude-code', session_key: 'fresh-session', bind_mcp: true })
+  await post('/api/register', { name: 'lane', team: 'default', agent_type: 'custom' })
+  const send = (body) => post('/api/send', { from: { name: 'lane', team: 'default' }, to: { name: 'claude-fresh' }, body })
+  const Database = require('better-sqlite3')
+  const age = (minutes) => {
+    const db = new Database(path.join(dir, 'data.db'))
+    db.prepare(`UPDATE messages SET sent_at = ? WHERE sent_at > ?`).run(new Date(Date.now() - minutes * 60_000).toISOString(), new Date(Date.now() - 60_000).toISOString())
+    db.close()
+  }
+  for (let i = 0; i < 55; i += 1) await send(`old ${i}`)
+  age(120)
+
+  const submits = []
+  const $ = {
+    env: { get: async (key) => (key === 'XATS_BASE' ? base : undefined) },
+    http: { fetch: async (url, init) => { const r = await fetch(url, init); return { ok: r.ok, status: r.status, text: await r.text() } } },
+    prompt: { submit: async (value) => { submits.push(value); return { text: value.text } } },
+    clock: { after: () => {}, every: () => {} },
+    ui: { invalidate: () => {} },
+  }
+  mod.setAgent(me.data.agent_id, 'claude-fresh')
+  const next = async (e) => e
+  await mod.onTurnStartActivity($, { text: '', turnId: 't1' }, next)
+  await mod.onTurnCompleteActivity($, { turnId: 't1' }, next)
+  const now = Date.now()
+  assert.equal(await mod.idleWake($, now + 2 * 60_000), 'host-queued')
+  assert.match(submits[0].text, /idle with 50\+ unread/)
+  assert.equal(await mod.idleWake($, now + 3 * 60_000), 'woken', 'the same backlog is not listed again')
+
+  await send('new order behind the backlog')
+  age(5)
+  assert.equal(await mod.idleWake($, now + 4 * 60_000), 'host-queued', 'newer mail wakes the session')
+  assert.equal(submits.length, 2)
+  assert.match(submits[1].text, /from lane/)
+  assert.doesNotMatch(submits[1].text, /new order behind the backlog/, 'still no bodies')
+  assert.equal(await mod.idleWake($, now + 5 * 60_000), 'woken', 'and only once')
+  assert.equal(submits.length, 2)
+})
