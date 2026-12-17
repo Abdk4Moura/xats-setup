@@ -1,7 +1,7 @@
 import type { FastifyInstance, FastifyRequest, FastifyReply } from 'fastify'
 import type Database from 'better-sqlite3'
 import { selectRebindCandidate, type LostBinding } from '../daemon/binding-recovery.js'
-import { loopbackClientPid, processAncestry } from '../daemon/peer-process.js'
+import { callerProcessChain } from '../daemon/peer-process.js'
 
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js'
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js'
@@ -309,7 +309,7 @@ export function mountMcp(
       // from the loopback socket's owning process, once per session.
       if (lost.length > 1 && originInfo.origin === 'local' && session.callerPids === undefined) {
         const sock = req.raw.socket
-        session.callerPids = processAncestry(loopbackClientPid(sock.remotePort ?? 0, sock.localPort ?? 0))
+        session.callerPids = callerProcessChain(sock.remotePort ?? 0, sock.localPort ?? 0)
       }
       const candidate = selectRebindCandidate(lost, session.callerPids ?? [])
       if (candidate) {
