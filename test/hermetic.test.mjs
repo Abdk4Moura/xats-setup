@@ -17,7 +17,7 @@ test('every test file imports the hermetic environment before anything else', ()
   const offenders = fs.readdirSync(testDir)
     .filter((name) => name.endsWith('.test.mjs'))
     .filter((name) => {
-      const firstImport = fs.readFileSync(path.join(testDir, name), 'utf8').split('\n').find((line) => line.startsWith('import '));
+      const firstImport = fs.readFileSync(path.join(testDir, name), 'utf8').split(/\r?\n/).find((line) => line.startsWith('import '));
       return firstImport !== "import './helpers/hermetic.mjs';";
     });
   assert.deepEqual(offenders, []);
