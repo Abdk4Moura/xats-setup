@@ -161,7 +161,7 @@ test('agy hook: the hook, the MCP bridge registration and the daemon are one age
   assert.match(notice(await run('PreInvocation')), /after bridge/)
 })
 
-test('agy hook: a daemon that is down means no output, quickly', { timeout: 120000 }, async t => {
+test('agy hook: a daemon that is down means no output, quickly', { timeout: 30000 }, async t => {
   const server = net.createServer()
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
   const port = server.address().port
@@ -239,7 +239,7 @@ async function badServer(t, handler) {
   return `http://127.0.0.1:${server.address().port}`
 }
 
-test('agy hook: a slow or malformed daemon means no output, well under the hook timeout', { timeout: 120000 }, async t => {
+test('agy hook: a slow or malformed daemon means no output, well under the hook timeout', { timeout: 30000 }, async t => {
   const slow = await badServer(t, () => { /* never answers */ })
   const junk = await badServer(t, (req, res) => { res.writeHead(200, { 'content-type': 'application/json' }); res.end(req.url.startsWith('/api/inbox') ? '{"messages":"nope"}' : 'not json') })
   const empty = await badServer(t, (req, res) => { res.writeHead(200); res.end('null') })
