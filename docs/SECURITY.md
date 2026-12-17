@@ -107,6 +107,77 @@ a member device can present itself from that device's address. An overlay
 running in userspace mode (no kernel interface) cannot provide authenticated
 source addresses to the bridge, so no peer is trusted through it.
 
+## Owner messages
+
+The owner is the person the agents work for. A lane must be able to tell "the
+owner decided X" from "a peer says the owner decided X", including when the
+owner can only reach the bus through another session (locked out of his own
+machine, typing into a build box).
+
+Mechanism (`lib/owner-key.mjs`, decided in one place, `daemon/src/daemon/owner.ts`):
+
+- One Ed25519 owner key, made with `xats-setup owner init` on an owner device.
+  The private key stays in `~/.xats/owner/owner-key.json` (0600) on owner
+  devices. Its id is derived from the key the same way a peer's device id is.
+- Every device that should honour owner messages pins the public key with
+  `xats-setup owner pin`. Pinning is local and explicit, like a manual peer
+  approval. It is never taken from the network: a peer cannot pin, replace or
+  "share" an owner key, and replacing a pin needs `--replace`.
+- The owner signs one message for one recipient: the signature covers the
+  recipient (team, name, device), the SHA-256 of subject and body, the reply
+  address, the issue time and a nonce. `owner sign` prints the envelope for any
+  relay to carry; `owner send` signs and sends from the owner device.
+- Each receiving daemon verifies against its own pin and records `verified` or
+  `unverified` with the reason. Lanes see the daemon's verdict (`authority` in
+  `get_inbox`, the label in the Claude notice), never the sender's claim.
+
+| Attack | Outcome |
+|---|---|
+| Peer or session writes "owner says X", or sends with `relay_owner` | Delivered as `unverified` (`unsigned_relay`). A relay can say the owner is talking through it; it cannot make that authoritative. |
+| Envelope signed by another key, or claiming the owner id with a bad signature | Refused at a local send (`owner_signature_refused`). Arriving from a peer: delivered as text, `unverified`. |
+| Relay edits the text of a signed message | Refused (`owner_message_altered`). |
+| Relay re-aims a signed message at another lane or device | Refused (`owner_message_for_another_recipient`). |
+| Relay changes where replies go | Refused (`bad_owner_signature`; `reply_to` is signed). For unsigned relays the reply address is always the sender itself. |
+| Relay sends the same signed message twice | Second copy refused (`owner_message_replayed`); each daemon remembers accepted nonces for twice the validity window. |
+| Old signature dug up later | Refused after 24 hours (`owner_message_expired`); a signature more than 5 minutes in the future is refused too. |
+| Device without a pin | Message delivered `unverified` (`no_owner_key_pinned`); the envelope is kept so a device that has the pin verifies it. |
+
+Why peer arrivals are delivered rather than dropped: refusing would stall the
+peer forwarder and hide what happened. The authority is what is refused; the
+text stays ordinary, untrusted peer mail.
+
+Replies and the owner channel: a message carrying the owner's words records
+where the owner can be reached (`reply_to`: the signed address, else the
+relaying session). `reply` answers there, and mail to `@owner` goes to the most
+recent such relay; `owner_channel` shows it and whether it was proven by a
+signature. Bound on misuse: an unsigned relay can make `@owner` mail come to
+itself, never elsewhere, and the channel is marked unverified when it does. A
+lane answering a verified message with `reply` uses the signed address.
+
+What this does not protect:
+
+- The owner key on a compromised owner device. Physical or account access to an
+  owner device means the key is compromised; re-run `owner init` on a clean
+  device and re-pin everywhere with `--replace`.
+- A compromised receiving device: its daemon decides the verdict for its lanes.
+  It cannot affect any other device's verdict, because each verifies itself.
+- What a lane does with a verified instruction. The signature proves who said
+  it, not that it is safe.
+- Messages the owner types through a relay without the key (the locked-out
+  case): they are `unverified` by design. Sign on any device that holds the key
+  (or pass a signed envelope to the relay) when the words must carry authority.
+
+## Bind recovery
+
+A Claude session claims its MCP connection with a short code shown in its
+SessionStart context: single use, 15 minutes. Recovery does not depend on that
+code. When an xats tool reports the session unbound, the session's own
+PostToolUse hook reads the session's bind token (0600, `~/.xats/sessions`) and
+asks the daemon (`/api/bind-code`, loopback only) for a fresh single-use code,
+which it hands to the model. The token already is the binding authority (the
+daemon accepts it directly), so deriving a code from it grants nothing new; a
+wrong token, another agent's token, or an offline identity gets no code.
+
 ## Revocation
 
 Revoking a peer removes its local trust record, stops federation/reconnect state,
@@ -143,7 +214,8 @@ accordingly.
 - Peer connectivity when neither side can open a connection to the other. When
   only one side can (a host firewall or NAT on the other), the side that can dial
   also pushes its roster and pulls the mail addressed to it.
-- Per-message signatures, recipient-sealed relays, offline/internet federation,
+- Per-message signatures for peer mail (only owner messages are signed; see
+  above), recipient-sealed relays, offline/internet federation,
   and automatic approval for `shared`/`open`; these are not shipped capabilities.
 
 ## Reporting

@@ -18,6 +18,7 @@ import { LocalDeliveryStore } from '../storage/local-delivery.js'
 import { localArrivalHub } from './local-arrival.js'
 import { mountLocalDeliveryApi } from './local-delivery-api.js'
 import { normalizePurpose } from '../lib/purpose.js'
+import { readOwnerChannel } from './owner.js'
 
 // Loopback-only, sessionless REST lifeboat. It reuses the SAME service layer as
 // the MCP tools (SendMessageService / GetInboxService / listAgentsForTeam) and
@@ -62,6 +63,8 @@ const sendBodySchema = z.object({
   body: z.string().min(1),
   need_reply: z.boolean().optional(),
   auto_poke: z.boolean().optional(),
+  relay_owner: z.boolean().optional(),
+  owner_envelope: z.string().min(1).max(4096).optional(),
 }).strict()
 
 type SendBody = z.infer<typeof sendBodySchema>
@@ -76,7 +79,8 @@ function isErrorResult(value: unknown): value is { error: string } {
 }
 
 function sendErrorStatus(error: string): number {
-  if (error === 'unknown_recipient') return 404
+  if (error === 'unknown_recipient' || error === 'owner_unreachable' || error === 'unknown_message') return 404
+  if (error === 'owner_signature_refused') return 403
   if (error === 'storage_unavailable') return 503
   return 400
 }
@@ -121,16 +125,21 @@ async function handleSend(ctx: RestCtx, req: FastifyRequest, reply: FastifyReply
     body: data.body,
     need_reply: data.need_reply,
     auto_poke: data.auto_poke,
+    relay_owner: data.relay_owner,
+    owner_envelope: data.owner_envelope,
     ...recipientFields(data.to),
   }
   const result = await wrapStorage(() => ctx.sendSvc.send(input))
   if (isErrorResult(result)) {
     // Address ambiguity must be actionable: callers need the exact candidates
     // (each with its stable ref) rather than a bare failure.
-    const candidates = 'candidates' in result ? (result as { candidates?: unknown }).candidates : undefined
-    return reply.code(sendErrorStatus(result.error)).send(candidates === undefined
-      ? { error: result.error }
-      : { error: result.error, candidates })
+    const { candidates, reason, detail } = result as { candidates?: unknown; reason?: string; detail?: string }
+    return reply.code(sendErrorStatus(result.error)).send({
+      error: result.error,
+      ...(candidates === undefined ? {} : { candidates }),
+      ...(reason === undefined ? {} : { reason }),
+      ...(detail === undefined ? {} : { detail }),
+    })
   }
   return reply.send(result)
 }
@@ -221,6 +230,14 @@ const arrivalsWaitSchema = z.object({
 
 const heartbeatBodySchema = z.object({
   agent_id: z.string().min(1),
+}).strict()
+
+// Mint a fresh bind code from the session's bind token. Whoever can read the
+// 0600 token file already holds the binding itself; the code is only a short,
+// model-typable form of it, so this widens nothing.
+const bindCodeBodySchema = z.object({
+  agent_id: z.string().min(1),
+  bind_token: z.string().regex(/^[0-9a-f]{64}$/),
 }).strict()
 
 const identityQuerySchema = z.object({
@@ -388,6 +405,14 @@ async function handleHeartbeat(ctx: RestCtx, req: FastifyRequest, reply: Fastify
   return reply.send({ ok: true })
 }
 
+async function handleBindCode(ctx: RestCtx, req: FastifyRequest, reply: FastifyReply): Promise<void> {
+  const parsed = bindCodeBodySchema.safeParse(req.body)
+  if (!parsed.success || !ctx.claudeBind) return reply.code(400).send({ error: 'invalid_request' })
+  const code = ctx.claudeBind.reissueCode(parsed.data.agent_id, parsed.data.bind_token)
+  if (!code) return reply.code(403).send({ error: 'bind_token_not_valid' })
+  return reply.send({ bind_code: code.code, expires_at: code.expiresAt })
+}
+
 async function handleWhoami(ctx: RestCtx, req: FastifyRequest, reply: FastifyReply): Promise<void> {
   const parsed = identityQuerySchema.safeParse(req.body)
   if (!parsed.success) {
@@ -474,4 +499,6 @@ export function mountRestApi(
   app.post('/api/deregister', (req, reply) => handleDeregister(ctx, req, reply))
   app.post('/api/heartbeat', (req, reply) => handleHeartbeat(ctx, req, reply))
   app.post('/api/whoami', (req, reply) => handleWhoami(ctx, req, reply))
+  app.post('/api/bind-code', (req, reply) => handleBindCode(ctx, req, reply))
+  app.get('/api/owner-channel', (_req, reply) => reply.send({ owner_channel: readOwnerChannel(ctx.db) }))
 }

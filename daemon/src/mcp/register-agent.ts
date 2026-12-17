@@ -48,7 +48,8 @@ function identityKey(device: string, team: string, name: string): string {
 }
 
 export function validateNameLabel(name: string): { ok: string } | { error: 'invalid_name_label' } {
-  if (name.includes(':') || name.includes('(') || name.includes(')')) {
+  // "@" names are addresses the daemon resolves itself ("@owner"), never agents.
+  if (name.includes(':') || name.includes('(') || name.includes(')') || name.startsWith('@')) {
     return { error: 'invalid_name_label' }
   }
   return { ok: name }

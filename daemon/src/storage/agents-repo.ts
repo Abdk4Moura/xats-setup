@@ -500,9 +500,41 @@ export class AgentsRepo {
     // marked offline stays `online: false` forever while it is demonstrably
     // replying, because the reaper only ever sets the column and touch only
     // moved last_seen_at.
+    // An adopted name lives exactly as long as the session that adopted it:
+    // touching the keeper touches its adopted names (keeper_agent_id).
     this.db.prepare(
-      `UPDATE agents SET last_seen_at=?, offline_since=NULL WHERE agent_id=?`
-    ).run(new Date().toISOString(), agent_id)
+      `UPDATE agents SET last_seen_at=?, offline_since=NULL WHERE agent_id=? OR keeper_agent_id=?`
+    ).run(new Date().toISOString(), agent_id, agent_id)
+  }
+
+  /**
+   * Record which session identity keeps an adopted name alive. The keeper is
+   * the Claude session identity (one with a session key) on this device that
+   * adopted the name: the agent this MCP session was bound to when it
+   * registered the new name, or else the session identity of the same Claude
+   * process (ui_pid). A name that is itself a session identity has no keeper.
+   * Returns the keeper's agent_id, or null.
+   */
+  adoptKeeper(agentId: string, opts: { callerAgentId?: string; uiPid?: number }): string | null {
+    const adopted = this.db.prepare(
+      `SELECT device, session_key FROM agents WHERE agent_id=?`
+    ).get(agentId) as { device: string; session_key: string | null } | undefined
+    if (!adopted || adopted.session_key !== null) return null
+    const sessionIdentity = `agent_type='claude-code' AND session_key IS NOT NULL AND offline_since IS NULL
+      AND device=? AND agent_id != ? AND keeper_agent_id IS NULL`
+    let keeper: { agent_id: string } | undefined
+    if (opts.callerAgentId) {
+      keeper = this.db.prepare(`SELECT agent_id FROM agents WHERE agent_id=? AND ${sessionIdentity}`)
+        .get(opts.callerAgentId, adopted.device, agentId) as { agent_id: string } | undefined
+    }
+    if (!keeper && opts.uiPid !== undefined) {
+      keeper = this.db.prepare(
+        `SELECT agent_id FROM agents WHERE runtime_ui_pid=? AND ${sessionIdentity} ORDER BY last_seen_at DESC LIMIT 1`
+      ).get(opts.uiPid, adopted.device, agentId) as { agent_id: string } | undefined
+    }
+    if (!keeper) return null
+    this.db.prepare(`UPDATE agents SET keeper_agent_id=? WHERE agent_id=?`).run(keeper.agent_id, agentId)
+    return keeper.agent_id
   }
 
   /**
@@ -539,7 +571,12 @@ export class AgentsRepo {
        WHERE agent_id = ? AND session_key = ?
          AND session_key IS NOT NULL`
     ).run(new Date().toISOString(), agentId, sessionKey)
-    return result.changes === 1
+    if (result.changes !== 1) return false
+    // The session ended, so the names it adopted are no longer reachable.
+    this.db.prepare(
+      `UPDATE agents SET offline_since = COALESCE(offline_since, ?) WHERE keeper_agent_id = ?`
+    ).run(new Date().toISOString(), agentId)
+    return true
   }
 
   deleteById(agent_id: string): boolean {

@@ -14,6 +14,9 @@ tool list alone makes the "which one am I?" question look harder than it is.
 | Say what this session is for | `set_purpose` | A short label ("lifecycle lane") shown in `list_agents` on every device. Also set at start by `register_agent({ purpose })` or the `XATS_PURPOSE` env var in the Claude and Codex hooks. |
 | Read mail | `get_inbox` | Omitting `since_event_id` consumes mail; passing `0` is a read-only preview. |
 | Send mail | `send_message` | Prefer `Name [ref]` from `list_agents`; `send_message_by_id` for exact UUIDs. |
+| Answer a message | `reply` | Goes to the message's `reply_to` (for owner mail: where the owner can read it), else to its sender. |
+| Reach the owner (the human) | `send_message` to `@owner` | Goes to the session that relays the owner now; `owner_channel` shows or declares it. |
+| Carry the owner's words | `send_message` with `relay_owner` (unverified) or `owner_envelope` (signed, verified) | See SECURITY.md, "Owner messages". |
 | Send to many | `broadcast`, `broadcast_to_role` | Same team only. |
 | One order, a part per agent | `send_fanout` | A `shared` body plus a `part` for each recipient, on any device. Every address resolves before anything is sent. |
 | Check a send | `get_delivery_status` | Wake-status observations, not proof a model read it. |
@@ -44,6 +47,8 @@ surface is a single flat catalog, not because they are part of normal use.
 ## Errors are decisions, not retries
 
 - `unknown_recipient` - no such mailbox on this device or team.
+- `owner_signature_refused` - the envelope does not make this message the owner's (the `reason` says which check failed). Do not retry without it, and do not resend the text as if it were the owner's.
+- `owner_unreachable` - no session relays the owner on this bus yet.
 - `ambiguous_address` / `ref_not_found` - the error carries `candidates`, each
   with its `ref`. Pick one; do not retry the bare name.
 - `name_taken` - `name_mode: "exact"` refused to displace a live holder.

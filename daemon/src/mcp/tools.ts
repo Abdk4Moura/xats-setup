@@ -40,6 +40,7 @@ import { autoBindCodexPane } from './auto-bind-codex-pane.js'
 import type { SessionOriginInfo } from '../daemon/network-origin.js'
 import type { DaemonContext } from '../daemon/server.js'
 import type { ClaudeBindCapabilities } from './claude-bind.js'
+import { readOwnerChannel, setOwnerChannel, clearOwnerChannel } from '../daemon/owner.js'
 
 export interface AgentIdHolder { current: string | undefined }
 
@@ -584,6 +585,9 @@ export function registerBusinessTools(
     }
     const connectionId = getSessionId?.() ?? caller()
     if (!connectionId) return { error: 'unknown_agent' }
+    // The identity this MCP session spoke as before this call: when the new
+    // name is an adopted one, that session identity keeps it alive.
+    const priorCaller = caller()
     const uiPidClientError = await preflightUiPidClient(args)
     if (uiPidClientError) return uiPidClientError
 
@@ -686,6 +690,7 @@ export function registerBusinessTools(
       } else if (fanout) {
         try { fanout.rebind(res.agent_id, res.team) } catch { /* best-effort */ }
       }
+      try { agents.adoptKeeper(res.agent_id, { callerAgentId: priorCaller, uiPid: args.ui_pid }) } catch { /* best-effort */ }
       if (args.agent_type === 'claude-code' && args.channel_session_id !== undefined) {
         const channelBind = bindChannelSvc
           ? bindChannelSvc.bind({
@@ -752,7 +757,7 @@ export function registerBusinessTools(
       description: [
         'Bind this MCP session to the Claude Code identity that the xats SessionStart hook already registered for you.',
         'Call it once per session, before or after other xats tools, when they report unknown_agent.',
-        'Pass the bind code from the xats context block (a value like "K7QM-2XPD"). Codes are single use and expire after 15 minutes.',
+        'Pass the bind code from the xats context block (a value like "K7QM-2XPD"). Codes are single use and expire after 15 minutes; when one is spent or expired, the session hook puts a fresh code in your context right after the failing xats call.',
         'Never ask the user for the code and never invent one: it is provided in the injected context, and registration on the daemon already happened.',
         'If no code is available, call register_agent with this session\'s existing name and ui_pid, or reconnect({ ui_pid: $PPID }) when the name is unknown.'
       ].join(' '),
@@ -769,7 +774,7 @@ export function registerBusinessTools(
       }
       const binding = bind.bindCode(args.code, sid)
       if (!binding) {
-        return { content: [{ type: 'text' as const, text: 'xats_bind failed: code invalid, expired or already used. If you know this session\'s existing name, call register_agent with that exact name and ui_pid: $PPID; otherwise call reconnect({ ui_pid: $PPID }). Re-run the xats installer only when you have no identity yet.' }] }
+        return { content: [{ type: 'text' as const, text: 'xats_bind failed: code invalid, expired or already used. A fresh code follows this result when the xats session hook is installed; use it. Otherwise, if you know this session\'s existing name, call register_agent with that exact name and ui_pid: $PPID; otherwise call reconnect({ ui_pid: $PPID }). Re-run the xats installer only when you have no identity yet.' }] }
       }
       onRegisterSuccess?.(binding.agentId, binding.team)
       return {
@@ -1046,7 +1051,9 @@ export function registerBusinessTools(
         subject: z.string().optional(),
         body: z.string().min(1),
         auto_poke: z.boolean().optional(),
-        need_reply: z.boolean().optional()
+        need_reply: z.boolean().optional(),
+        relay_owner: z.boolean().optional().describe('True when this body is the owner (the human) speaking through you. Shown to the recipient as an unverified owner claim, with replies routed back to you. Only owner_envelope makes it verified.'),
+        owner_envelope: z.string().max(4096).optional().describe('The owner\'s signed envelope for this exact recipient, subject and body (from `xats-setup owner sign`). Pass it verbatim; a forged or re-aimed one is refused.'),
       }).strict()
     },
     async (args: {
@@ -1056,10 +1063,61 @@ export function registerBusinessTools(
       body: string
       auto_poke?: boolean
       need_reply?: boolean
+      relay_owner?: boolean
+      owner_envelope?: string
     }) => {
       const who = requireAgent()
       if (typeof who !== 'string') return toText(who)
       return run(() => sendSvc.send({ from: who, ...args }))
+    }
+  )
+
+  // reply: answer a message where its sender asked for answers to go
+  server.registerTool(
+    'reply',
+    {
+      title: 'Reply to a message',
+      description: [
+        'Answer one message from your inbox. The daemon sends it to that message\'s reply_to (for owner messages: the session the owner can actually read) or, when it has none, to its sender.',
+        'Prefer this over send_message when answering anything that came from the owner or through a relay.',
+      ].join(' '),
+      inputSchema: z.object({
+        message_id: z.string().min(1),
+        subject: z.string().optional(),
+        body: z.string().min(1),
+        need_reply: z.boolean().optional(),
+      }).strict(),
+    },
+    async (args: { message_id: string; subject?: string; body: string; need_reply?: boolean }) => {
+      const who = requireAgent()
+      if (typeof who !== 'string') return toText(who)
+      const { message_id, ...rest } = args
+      return run(() => sendSvc.send({ from: who, reply_to_message_id: message_id, ...rest }))
+    }
+  )
+
+  // owner_channel: who relays the owner (the human) right now
+  server.registerTool(
+    'owner_channel',
+    {
+      title: 'Owner channel',
+      description: [
+        'The owner (the human) is reachable through one relaying session at a time. `show` returns it; `relay` records that the owner is talking to you in your window now (so mail to "@owner" comes to you); `clear` forgets it.',
+        'A message that arrives carrying the owner\'s words updates it automatically. Send to the owner with send_message({ to_agent_name: "@owner" }).',
+      ].join(' '),
+      inputSchema: z.object({ action: z.enum(['show', 'relay', 'clear']) }).strict(),
+    },
+    async (args: { action: 'show' | 'relay' | 'clear' }) => {
+      const who = requireAgent()
+      if (typeof who !== 'string') return toText(who)
+      const row = agents.findById(who)!
+      return run(() => {
+        if (args.action === 'relay') {
+          return { ok: true, owner_channel: setOwnerChannel(db, { team: row.team, relay: `${row.name}:${row.device}`, verified: false, source: 'declared' }) }
+        }
+        if (args.action === 'clear') { clearOwnerChannel(db); return { ok: true, owner_channel: null } }
+        return { owner_channel: readOwnerChannel(db) }
+      })
     }
   )
 

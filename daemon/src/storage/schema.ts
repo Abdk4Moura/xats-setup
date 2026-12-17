@@ -291,6 +291,7 @@ export function applySchema(
   initLocalDeliverySchema(db)
   if (opts.localDevice !== undefined) relabelLocalDevice(db, opts.localDevice, opts.unrecordedPriorDevice)
   mergeSplitIdentities(db)
+  migrateOwnerChannel(db)
 }
 
 /**
@@ -357,4 +358,41 @@ function migrateClaudeBindCodeColumns(db: Database.Database): void {
   if (!cols.has('code_hash')) db.exec('ALTER TABLE claude_bind_capabilities ADD COLUMN code_hash TEXT')
   if (!cols.has('code_expires_at')) db.exec('ALTER TABLE claude_bind_capabilities ADD COLUMN code_expires_at TEXT')
   db.exec('CREATE UNIQUE INDEX IF NOT EXISTS idx_claude_bind_code_hash ON claude_bind_capabilities(code_hash) WHERE code_hash IS NOT NULL')
+}
+
+// The owner channel (W3): a human reachable through a relaying session, owner
+// signatures checked per receiver, and adopted names kept alive by the session
+// that adopted them. Every addition is idempotent.
+function migrateOwnerChannel(db: Database.Database): void {
+  const columns = (table: string) => new Set(
+    (db.prepare(`PRAGMA table_info(${table})`).all() as { name: string }[]).map((c) => c.name),
+  )
+  const msg = columns('messages')
+  // Where answers to this message go, as "name:device" (team is the message's).
+  if (!msg.has('reply_to')) db.exec('ALTER TABLE messages ADD COLUMN reply_to TEXT')
+  // 'owner' when the sender says it carries the owner's words.
+  if (!msg.has('relayed_for')) db.exec('ALTER TABLE messages ADD COLUMN relayed_for TEXT')
+  // The signed envelope as received, so a peer forwarder can pass it on and
+  // the next receiver verifies it again itself.
+  if (!msg.has('owner_envelope')) db.exec('ALTER TABLE messages ADD COLUMN owner_envelope TEXT')
+  // This daemon's verdict: 'verified' or 'unverified', with the reason.
+  if (!msg.has('owner_status')) db.exec('ALTER TABLE messages ADD COLUMN owner_status TEXT')
+  if (!msg.has('owner_reason')) db.exec('ALTER TABLE messages ADD COLUMN owner_reason TEXT')
+  // An adopted name is kept alive by the session identity that adopted it.
+  if (!columns('agents').has('keeper_agent_id')) db.exec('ALTER TABLE agents ADD COLUMN keeper_agent_id TEXT')
+  db.exec('CREATE INDEX IF NOT EXISTS idx_agents_keeper ON agents(keeper_agent_id) WHERE keeper_agent_id IS NOT NULL')
+  // Who relays the owner right now. One row: the owner is one person.
+  db.exec(`CREATE TABLE IF NOT EXISTS owner_channel (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    team TEXT NOT NULL,
+    relay TEXT NOT NULL,
+    verified INTEGER NOT NULL DEFAULT 0,
+    source TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  )`)
+  // Owner nonces this daemon accepted, so one signature authorises one message.
+  db.exec(`CREATE TABLE IF NOT EXISTS owner_nonces (
+    nonce TEXT PRIMARY KEY,
+    accepted_at TEXT NOT NULL
+  )`)
 }

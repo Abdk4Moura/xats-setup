@@ -320,6 +320,20 @@ async function sessionIDOf($) {
   }
   return lastSessionID;
 }
+/**
+ * The session key the SessionStart hook registered this session under. A
+ * background job registers as "job-<job id>" (from CLAUDE_JOB_DIR), so the
+ * mod finds it, polls it and wakes it with a plugin prompt like any session:
+ * no Monitor on a wake file.
+ */
+async function sessionKeyOf($) {
+  let jobDir = "";
+  try { jobDir = String((await $.env.get("CLAUDE_JOB_DIR")) || ""); } catch { jobDir = ""; }
+  const jobId = jobDir.replace(/[\\/]+$/, "").split(/[\\/]/).pop() || "";
+  if (jobId) return `job-${jobId}`;
+  return sessionIDOf($);
+}
+
 const DEFAULT_PORT = 9100;
 const POLL_MS = 3000;
 const HEARTBEAT_MS = 30000;
@@ -494,7 +508,12 @@ function summaryLine(message) {
   const subject = message.subject ? `: ${message.subject}` : "";
   const eventId = Number(message.event_id);
   const event = Number.isSafeInteger(eventId) && eventId >= 0 ? ` #${eventId}` : "";
-  return `-${event} from ${message.from_name || "unknown"}${subject}${message.need_reply ? " (needs reply)" : ""}`;
+  // Owner authority is the daemon's verdict, never the sender's words.
+  const owner = message.relayed_for === "owner"
+    ? (message.owner_status === "verified" ? " [OWNER, verified signature]" : " [owner claim, UNVERIFIED]")
+    : "";
+  const reply = message.reply_to ? ` (answer with reply, goes to ${cleanLine(message.reply_to)})` : "";
+  return `-${event} from ${message.from_name || "unknown"}${owner}${subject}${message.need_reply ? " (needs reply)" : ""}${reply}`;
 }
 
 function payloadText(messages) {
@@ -511,7 +530,7 @@ function payloadText(messages) {
 /** Find the agent the SessionStart hook registered for this session. */
 async function resolveIdentity($, base) {
   if (agentId) return true;
-  const sessionID = await sessionIDOf($);
+  const sessionID = await sessionKeyOf($);
   if (!sessionID || sessionID.startsWith("<error")) return false;
   const url = `${base}/api/agents?team=${encodeURIComponent(team)}`;
   const data = await readJson($, url);
@@ -529,7 +548,7 @@ async function resolveIdentity($, base) {
 }
 
 async function acceptedCursorPath($) {
-  const sessionID = await sessionIDOf($);
+  const sessionID = await sessionKeyOf($);
   // A session id is a UUID on supported hosts. Never allow a host-supplied
   // path separator (or a long arbitrary string) into the filename.
   if (!/^[A-Za-z0-9_-]{1,128}$/.test(sessionID)) return "";

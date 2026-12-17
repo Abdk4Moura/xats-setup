@@ -73,7 +73,12 @@ test('MCP entries follow the discovered port, not the 9100 default', async (t) =
   assert.equal(claudeJson.mcpServers['cross-agent-teams'].url, 'http://127.0.0.1:9102/mcp');
   const skill = fs.readFileSync(path.join(paths.claudeDir, 'skills', 'xats', 'SKILL.md'), 'utf8');
   assert.match(skill, /mcp__cross-agent-teams__get_inbox/);
-  assert.ok(fs.existsSync(path.join(paths.xatsRoot, 'cc-heartbeat.sh')));
+  // Adopted names are kept alive by the daemon; no separate heartbeat script.
+  assert.ok(!fs.existsSync(path.join(paths.xatsRoot, 'cc-heartbeat.sh')));
+  const rebind = JSON.parse(fs.readFileSync(paths.claudeSettings, 'utf8')).hooks.PostToolUse
+  assert.equal(rebind.length, 1)
+  assert.equal(rebind[0].matcher, '^mcp__cross-agent-teams__.*$', 'bind recovery runs only after xats tools')
+  assert.match(rebind[0].hooks[0].command, /xats-hook\.mjs" rebind$/)
   // The input-rewriting bind hook is retired: auto mode refuses a tool call whose
   // arguments were rewritten after review. Binding is now the model's own call.
   assert.ok(!fs.existsSync(path.join(paths.xatsRoot, 'xats-bind-hook.mjs')),

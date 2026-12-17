@@ -125,6 +125,11 @@ Options:
 Components: ${ALL.join(', ')}  (harness is deprecated alias for opencode,mimocode,pi)
 Agents: ${AGENTS.join(', ')} — pick any subset (default: all). Example: --only=daemon,service,pi
 
+Owner messages (signed by the owner's key, verified by every device that pinned it):
+  npx xats-setup owner init     make the owner key on an owner device
+  npx xats-setup owner pin <f>  pin the owner's public key on any device
+  npx xats-setup owner send --to name:device <text>   send a signed owner message
+
 Peer networking (installed with the peer component; listener remains off until opted in):
   npx xats-setup peer run       start HTTPS + mDNS in the foreground
   npx xats-setup peer enable    start now and install a user service at login
@@ -239,6 +244,12 @@ async function promptResetConfirm(components, paths) {
 
 async function main() {
   const argv = process.argv.slice(2);
+  if (argv[0] === 'owner') {
+    const { runOwnerCli } = await import('./lib/owner-cli.mjs');
+    try { process.exitCode = await runOwnerCli(argv.slice(1)); }
+    catch (error) { console.error(`owner: ${error.message}`); process.exitCode = 1; }
+    return;
+  }
   if (argv[0] === 'peer') {
     const paths = getPaths();
     const entry = path.join(paths.xatsRoot, 'peer', 'peer.mjs');
