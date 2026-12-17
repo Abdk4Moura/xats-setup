@@ -6,7 +6,7 @@ import net from 'node:net'
 import os from 'node:os'
 import path from 'node:path'
 import { spawn } from 'node:child_process'
-import { fileURLToPath } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js'
 
@@ -215,4 +215,62 @@ test('xats_bind claims a session with a short code, which is then spent', { time
       await Promise.allSettled([claimer.close(), bystander.close()])
     }
   })
+})
+
+// A daemon restart drops every MCP session's binding. With several Claude
+// sessions on the host, the daemon used to refuse to rebind any of them and
+// each session saw unknown_agent until it was re-bound by hand. The reconnecting
+// session is now matched to its identity by the process that opened the
+// loopback connection (the recorded Claude process or a child of it).
+test('after a daemon restart each of several Claude sessions keeps its own identity without re-binding', { timeout: 90000, skip: !deps || !fs.existsSync(cli) }, async () => {
+  const sdk = path.join(root, 'node_modules', '@modelcontextprotocol', 'sdk', 'dist', 'esm', 'client')
+  const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'xats-rebind-'))
+  // A stand-in for a Claude process: it waits, then its child makes the MCP
+  // calls, as Claude Code's MCP client does from inside the Claude process tree.
+  fs.writeFileSync(path.join(scratch, 'mcp-call.mjs'), `
+import { Client } from ${JSON.stringify(pathToFileURL(path.join(sdk, 'index.js')).href)}
+import { StreamableHTTPClientTransport } from ${JSON.stringify(pathToFileURL(path.join(sdk, 'streamableHttp.js')).href)}
+const client = new Client({ name: 'claude-code', version: '0' })
+await client.connect(new StreamableHTTPClientTransport(new URL(process.argv[2] + '/mcp')))
+const r = await client.callTool({ name: 'get_inbox', arguments: {} })
+process.stdout.write(r.content[0].text)
+await client.close()
+`)
+  fs.writeFileSync(path.join(scratch, 'holder.mjs'), `
+import { spawn } from 'node:child_process'
+process.stdin.once('data', (base) => {
+  const c = spawn(process.execPath, [${JSON.stringify(path.join(scratch, 'mcp-call.mjs'))}, String(base).trim()], { stdio: ['ignore', 'inherit', 'inherit'] })
+  c.on('exit', (code) => process.exit(code ?? 1))
+})
+`)
+  const holders = []
+  const holder = () => {
+    const p = spawn(process.execPath, [path.join(scratch, 'holder.mjs')], { stdio: ['pipe', 'pipe', 'pipe'] })
+    let out = ''
+    p.stdout.on('data', (c) => { out += c })
+    holders.push(p)
+    return { pid: p.pid, call: (base) => new Promise((resolve) => { p.on('exit', () => resolve(JSON.parse(out || '{}'))); p.stdin.end(`${base}\n`) }) }
+  }
+  try {
+    await fixture(async (base, { restart }) => {
+      const a = holder()
+      const b = holder()
+      const alice = await post(base, '/api/register', { name: 'claude-alice', team: 'default', agent_type: 'claude-code', session_key: 'sess-alice', ui_pid: a.pid })
+      const bob = await post(base, '/api/register', { name: 'claude-bob', team: 'default', agent_type: 'claude-code', session_key: 'sess-bob', ui_pid: b.pid })
+      assert.equal(alice.status, 200); assert.equal(bob.status, 200)
+      await post(base, '/api/register', { name: 'sender', team: 'default', agent_type: 'custom' })
+      await post(base, '/api/send', { from: { team: 'default', name: 'sender' }, to: { agent_id: alice.data.agent_id }, body: 'for alice', auto_poke: false })
+      await post(base, '/api/send', { from: { team: 'default', name: 'sender' }, to: { agent_id: bob.data.agent_id }, body: 'for bob', auto_poke: false })
+      await restart({})
+      const atA = await a.call(base)
+      assert.equal(atA.error, undefined, JSON.stringify(atA))
+      assert.deepEqual(atA.messages.map((m) => m.body), ['for alice'])
+      const atB = await b.call(base)
+      assert.equal(atB.error, undefined, JSON.stringify(atB))
+      assert.deepEqual(atB.messages.map((m) => m.body), ['for bob'])
+    })
+  } finally {
+    for (const p of holders) { try { p.kill() } catch { /* gone */ } }
+    fs.rmSync(scratch, { recursive: true, force: true })
+  }
 })

@@ -35,3 +35,15 @@ test('malformed candidates are refused', () => {
   assert.equal(selectRebindCandidate([{ agent_id: '', team: 'default' }]), null)
   assert.equal(selectRebindCandidate([{ agent_id: 'a1', team: '' }]), null)
 })
+
+test('several lost bindings: the one whose Claude process is the caller (or its ancestor) is rebound, never a guess', () => {
+  const lost = [
+    { agent_id: 'a1', team: 'default', runtime_ui_pid: 3382 },
+    { agent_id: 'a2', team: 'default', runtime_ui_pid: 4100 },
+    { agent_id: 'a3', team: 'default', runtime_ui_pid: null },
+  ]
+  assert.deepEqual(selectRebindCandidate(lost, [9001, 3382, 3301]), { agent_id: 'a1', team: 'default' })
+  assert.equal(selectRebindCandidate(lost, [9001, 3301]), null, 'no process match: refused')
+  assert.equal(selectRebindCandidate(lost, []), null, 'no caller process known: refused')
+  assert.equal(selectRebindCandidate([...lost, { agent_id: 'a4', team: 'default', runtime_ui_pid: 3382 }], [3382]), null, 'two identities on one process: refused')
+})
