@@ -1,3 +1,4 @@
+import './helpers/hermetic.mjs';
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { __internals as mod, __nativeInternals as native, nativeBridgeState, register } from '../assets/claude/mod/hooks/register.js'
@@ -82,7 +83,8 @@ test('hint immediately submits only attributed notice; connected mode stops all 
   assert.match(f.submits[0].text, /mcp__cross-agent-teams__get_inbox/)
   assert.doesNotMatch(f.submits[0].text, /SECRET BODY/)
   assert.equal(f.submits[0].asUser, undefined)
-  assert.deepEqual(f.acks, [{ attempt_id: hint.attempt_id, stage: 'host-queued' }])
+  // The session got a notice, not the body: the daemon will not count it read.
+  assert.deepEqual(f.acks, [{ attempt_id: hint.attempt_id, stage: 'host-queued', delivered: 'notice' }])
   const count = f.requests.length
   await mod.poll(f.$)
   await mod.deliver(f.$)
@@ -152,7 +154,7 @@ test('a delayed old-generation refusal persists before a covering read and keeps
   assert.equal(mod.state().localAttempt.attempt_id, replacement.attempt_id)
   native.receive(state, { kind: 'receipt', attempt_id: original.attempt_id, generation: 1, event_id: 7, stage: 'refused' })
   await mod.flushNativeReceipts(f.$)
-  assert.deepEqual(f.acks.at(-1), { attempt_id: original.attempt_id, stage: 'refused', observed_generation: 1 })
+  assert.deepEqual(f.acks.at(-1), { attempt_id: original.attempt_id, stage: 'refused', observed_generation: 1, delivered: 'notice' })
   assert.equal(mod.state().localOutcomes[7].stage, 'refused')
   options.cursor = 7
   assert.equal(await mod.processLocalHint(f.$, replacement), 'refused')
@@ -596,7 +598,7 @@ test('busy submit retries at the next turn boundary and then succeeds', async ()
   f.$.prompt.submit = async (value) => { f.submits.push(value); return { ok: true } }
   await mod.localTick(f.$)
   assert.equal(f.submits.length, 2)
-  assert.deepEqual(f.acks[0], { attempt_id: hint.attempt_id, stage: 'host-queued' })
+  assert.deepEqual(f.acks[0], { attempt_id: hint.attempt_id, stage: 'host-queued', delivered: 'notice' })
 })
 
 test('re-arms after a daemon restart without surrendering ownership to polling', async () => {
@@ -614,7 +616,7 @@ test('re-arms after a daemon restart without surrendering ownership to polling',
   // The daemon comes back on the same lease: the same claim is delivered.
   options.fetch = undefined
   await mod.localTick(f.$)
-  assert.deepEqual(f.acks[0], { attempt_id: hint.attempt_id, stage: 'host-queued' })
+  assert.deepEqual(f.acks[0], { attempt_id: hint.attempt_id, stage: 'host-queued', delivered: 'notice' })
   assert.equal(f.submits.length, 1, 'exactly one host submission after recovery')
 })
 

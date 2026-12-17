@@ -1,3 +1,4 @@
+import './helpers/hermetic.mjs';
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
@@ -10,7 +11,7 @@ import { buildSync } from 'esbuild'
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js'
 import { pinnedCall } from '../mcp-stdio/src/identity.mjs'
-import { noticeText, watch } from '../mcp-stdio/src/agy-hook.mjs'
+import { noticeText, watch, runHook } from '../mcp-stdio/src/agy-hook.mjs'
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const hook = path.join(root, 'mcp-stdio', 'src', 'agy-hook.mjs')
@@ -138,19 +139,41 @@ test('agy hook: the hook, the MCP bridge registration and the daemon are one age
   assert.match(notice(await run('PreInvocation')), /after bridge/)
 })
 
-test('agy hook: a daemon that is down means no output, quickly', { timeout: 30000 }, async t => {
-  const server = net.createServer()
+// How long the hook itself takes, measured in this process. Timing the spawned
+// hook measured Node's own start-up too, which on a loaded machine alone ran
+// past the budget; the hook's work is what the budget is about.
+async function hookWork(base, home, event) {
+  const config = path.join(home, 'mcp_config.json')
+  fs.writeFileSync(config, JSON.stringify({ mcpServers: { bus: { env: { XATS_NAME: BASE, XATS_TEAM: 'default', XATS_PORT: '1' } } } }))
+  const out = []
+  const started = Date.now()
+  await runHook({ event, input: { hookEventName: event, conversationId: CONV, rootConversationId: CONV }, configFile: config,
+    env: { XATS_BASE_URL: base }, home, emit: output => out.push(output) }).catch(() => {})
+  return { ms: Date.now() - started, out }
+}
+
+// A daemon that is down: the port is held by this test (so no other test can
+// take it between a close and the hook's connect) and every connection is
+// reset, which is what the hook sees from a dead daemon.
+async function downServer(t) {
+  const server = net.createServer(socket => socket.resetAndDestroy ? socket.resetAndDestroy() : socket.destroy())
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
-  const port = server.address().port
-  await new Promise(resolve => server.close(resolve))
+  t.after(() => new Promise(resolve => server.close(resolve)))
+  return `http://127.0.0.1:${server.address().port}`
+}
+
+test('agy hook: a daemon that is down means no output, quickly', { timeout: 30000 }, async t => {
+  const base = await downServer(t)
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'xats-agy-down-'))
   t.after(() => fs.rmSync(home, { recursive: true, force: true }))
-  const run = hookRunner(`http://127.0.0.1:${port}`, home, CONV)
+  const run = hookRunner(base, home, CONV)
   for (const event of ['SessionStart', 'PreInvocation', 'Stop']) {
     const result = await run(event)
     assert.equal(result.code, 0)
     assert.equal(result.out, '')
-    assert.ok(result.ms < 2000, `${event} took ${result.ms} ms`)
+    const work = await hookWork(base, home, event)
+    assert.deepEqual(work.out, [])
+    assert.ok(work.ms < 2000, `${event} took ${work.ms} ms`)
   }
 })
 
@@ -227,7 +250,9 @@ test('agy hook: a slow or malformed daemon means no output, well under the hook 
       const result = await run(event)
       assert.equal(result.code, 0)
       assert.equal(result.out, '', `${event} against ${base}`)
-      assert.ok(result.ms < 3000, `${event} took ${result.ms} ms`)
+      const work = await hookWork(base, home, event)
+      assert.deepEqual(work.out, [], `${event} against ${base}`)
+      assert.ok(work.ms < 3000, `${event} took ${work.ms} ms`)
     }
   }
 })
@@ -285,6 +310,19 @@ test('agy hook: XATS_AGY_NOTICE=user injects the same notice as a user message',
   const result = await run('PreInvocation')
   assert.equal(result.json.injectSteps.length, 1)
   assert.match(result.json.injectSteps[0].userMessage, /^xats: new mail from sender \(as user\)/)
+})
+
+test('agy hook: PreInvocation reports busy and Stop reports idle to the daemon', { timeout: 30000 }, async t => {
+  const d = await daemon(t)
+  const run = setup(t, d)
+  await run('SessionStart')
+  const row = async () => (await d.call('GET', '/api/agents?team=default')).data.agents.find(a => a.name === nameFor(CONV))
+  assert.equal((await row()).activity, null, 'no turn yet')
+  await run('PreInvocation', { invocationNum: 1 })
+  assert.equal((await row()).activity.state, 'busy')
+  assert.equal((await row()).activity.source, 'agy-hook')
+  await run('Stop')
+  assert.equal((await row()).activity.state, 'idle')
 })
 
 test('agy hook: a turn started by the terminal wake gets no second notice', { timeout: 30000 }, async t => {

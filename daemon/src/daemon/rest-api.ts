@@ -17,6 +17,10 @@ import type { ClaudeBindCapabilities } from '../mcp/claude-bind.js'
 import { LocalDeliveryStore } from '../storage/local-delivery.js'
 import { localArrivalHub } from './local-arrival.js'
 import { mountLocalDeliveryApi } from './local-delivery-api.js'
+import { normalizePurpose } from '../lib/purpose.js'
+import { readOwnerChannel } from './owner.js'
+import { readStatus, recordActivity, recordPeerRead } from '../storage/coordination.js'
+import { applyTaskCopies, exportTaskCopies } from '../mcp/tasks.js'
 
 // Loopback-only, sessionless REST lifeboat. It reuses the SAME service layer as
 // the MCP tools (SendMessageService / GetInboxService / listAgentsForTeam) and
@@ -39,9 +43,12 @@ interface RestCtx {
   claudeBind?: ClaudeBindCapabilities
 }
 
+// `device` defaults to this daemon's own label. A peer bridge names the mirrored
+// remote agent it speaks for by that agent's real (device, team, name).
 const identitySchema = z.object({
   team: z.string().min(1),
   name: z.string().min(1),
+  device: z.string().min(1).optional(),
 }).strict()
 
 // `to` is EITHER an agent_id OR a (name, optional team) pair. `.strict()` on each
@@ -58,6 +65,10 @@ const sendBodySchema = z.object({
   body: z.string().min(1),
   need_reply: z.boolean().optional(),
   auto_poke: z.boolean().optional(),
+  relay_owner: z.boolean().optional(),
+  owner_envelope: z.string().min(1).max(4096).optional(),
+  // Validated against the typed field set inside SendMessageService.send.
+  fields: z.record(z.string(), z.unknown()).optional(),
 }).strict()
 
 type SendBody = z.infer<typeof sendBodySchema>
@@ -72,7 +83,8 @@ function isErrorResult(value: unknown): value is { error: string } {
 }
 
 function sendErrorStatus(error: string): number {
-  if (error === 'unknown_recipient') return 404
+  if (error === 'unknown_recipient' || error === 'owner_unreachable' || error === 'unknown_message') return 404
+  if (error === 'owner_signature_refused') return 403
   if (error === 'storage_unavailable') return 503
   return 400
 }
@@ -105,7 +117,7 @@ async function handleSend(ctx: RestCtx, req: FastifyRequest, reply: FastifyReply
   }
   const data = parsed.data
   const fromRow = ctx.agents.findByIdentity({
-    device: ctx.localDevice,
+    device: data.from.device ?? ctx.localDevice,
     team: data.from.team,
     name: data.from.name,
   })
@@ -117,16 +129,22 @@ async function handleSend(ctx: RestCtx, req: FastifyRequest, reply: FastifyReply
     body: data.body,
     need_reply: data.need_reply,
     auto_poke: data.auto_poke,
+    relay_owner: data.relay_owner,
+    owner_envelope: data.owner_envelope,
+    fields: data.fields,
     ...recipientFields(data.to),
   }
   const result = await wrapStorage(() => ctx.sendSvc.send(input))
   if (isErrorResult(result)) {
     // Address ambiguity must be actionable: callers need the exact candidates
     // (each with its stable ref) rather than a bare failure.
-    const candidates = 'candidates' in result ? (result as { candidates?: unknown }).candidates : undefined
-    return reply.code(sendErrorStatus(result.error)).send(candidates === undefined
-      ? { error: result.error }
-      : { error: result.error, candidates })
+    const { candidates, reason, detail } = result as { candidates?: unknown; reason?: string; detail?: string }
+    return reply.code(sendErrorStatus(result.error)).send({
+      error: result.error,
+      ...(candidates === undefined ? {} : { candidates }),
+      ...(reason === undefined ? {} : { reason }),
+      ...(detail === undefined ? {} : { detail }),
+    })
   }
   return reply.send(result)
 }
@@ -135,6 +153,7 @@ async function handleInbox(ctx: RestCtx, req: FastifyRequest, reply: FastifyRepl
   const query = req.query as Record<string, unknown>
   const team = typeof query.team === 'string' ? query.team : undefined
   const name = typeof query.name === 'string' ? query.name : undefined
+  const device = typeof query.device === 'string' && query.device.length > 0 ? query.device : ctx.localDevice
   if (!team || !name) {
     return reply.code(400).send({ error: 'invalid_request', detail: 'team and name are required' })
   }
@@ -146,10 +165,11 @@ async function handleInbox(ctx: RestCtx, req: FastifyRequest, reply: FastifyRepl
     }
     since_event_id = n
   }
-  const owner = ctx.agents.findByIdentity({ device: ctx.localDevice, team, name })
+  const owner = ctx.agents.findByIdentity({ device, team, name })
   if (!owner) return reply.code(404).send({ error: 'unknown_owner' })
 
-  const result = await wrapStorage(() => ctx.inboxSvc.get({ caller: owner.agent_id, since_event_id }))
+  const unread_only = query.unread === '1' || query.unread === 'true'
+  const result = await wrapStorage(() => ctx.inboxSvc.get({ caller: owner.agent_id, since_event_id, unread_only }))
   if (isErrorResult(result)) {
     return reply.code(503).send({ error: result.error })
   }
@@ -186,6 +206,9 @@ const registerBodySchema = z.object({
   name: z.string().min(1),
   team: z.string().optional(),
   role: z.string().optional(),
+  // What this session is for ("lifecycle lane"). Omitted keeps the stored
+  // label; null or "" clears it. Validated by lib/purpose.ts.
+  purpose: z.string().nullish(),
   device: z.string().nullish(),
   agent_type: z.string().optional(),
   agent_type_name: z.string().optional(),
@@ -206,8 +229,55 @@ const deregisterBodySchema = z.object({
   retain_mailbox: z.boolean().optional(),
 }).strict()
 
+const arrivalsWaitSchema = z.object({
+  after: z.coerce.number().int().min(0).optional(),
+  timeout_ms: z.coerce.number().int().min(0).max(20000).optional(),
+}).strict()
+
 const heartbeatBodySchema = z.object({
   agent_id: z.string().min(1),
+}).strict()
+
+// Mint a fresh bind code from the session's bind token. Whoever can read the
+// 0600 token file already holds the binding itself; the code is only a short,
+// model-typable form of it, so this widens nothing.
+const bindCodeBodySchema = z.object({
+  agent_id: z.string().min(1),
+  bind_token: z.string().regex(/^[0-9a-f]{64}$/),
+}).strict()
+
+// What a runtime hook (the Claude mod, the agy hook, the opencode plugin) or the
+// peer bridge reports about an agent. A tool name without a state records a
+// tool call and leaves busy/idle as last reported.
+const activityBodySchema = z.object({
+  agent_id: z.string().min(1),
+  state: z.enum(['busy', 'idle']).optional(),
+  tool: z.string().min(1).max(128).optional(),
+  source: z.string().min(1).max(32),
+  // A peer bridge relays the times the agent's own daemon recorded.
+  state_at: z.string().datetime().optional(),
+  tool_at: z.string().datetime().optional(),
+}).strict()
+
+const readStatusBodySchema = z.object({
+  message_ids: z.array(z.string().min(1)).max(500),
+}).strict()
+
+const peerReadBodySchema = z.object({
+  message_id: z.string().min(1),
+  read_at: z.string().min(1),
+  reader_ids: z.array(z.string().min(1)).max(4000),
+}).strict()
+
+const deviceLabel = z.string().regex(/^[a-z0-9_-]{1,64}$/)
+
+const taskExportBodySchema = z.object({ device: deviceLabel }).strict()
+
+const taskCopiesBodySchema = z.object({
+  device: deviceLabel,
+  copies: z.array(z.unknown()).max(500).optional(),
+  removals: z.array(z.string()).max(500).optional(),
+  drop_all: z.boolean().optional(),
 }).strict()
 
 const identityQuerySchema = z.object({
@@ -220,6 +290,14 @@ function agentTypeFromString(s: string | undefined): import('../lib/agent-type.j
   const known = ['opencode', 'claude-code', 'codex', 'custom'] as const
   if (s && (known as readonly string[]).includes(s)) return s as import('../lib/agent-type.js').AgentType
   return undefined
+}
+
+export const PEER_SHADOW_ROLE = '__peer_shadow__'
+
+function validatePeerDeviceLabel(raw: string): { ok: string } | { error: 'invalid_device_label' } {
+  const device = raw.trim()
+  if (device.length === 0 || device.length > 64 || !/^[a-z0-9_-]+$/.test(device)) return { error: 'invalid_device_label' }
+  return { ok: device }
 }
 
 async function handleRegister(ctx: RestCtx, req: FastifyRequest, reply: FastifyReply): Promise<void> {
@@ -253,11 +331,19 @@ async function handleRegister(ctx: RestCtx, req: FastifyRequest, reply: FastifyR
     if ('error' in validTeam) return reply.code(400).send({ error: validTeam.error })
   }
 
-  const deviceResult = resolveEffectiveDevice({
-    requestedDevice: data.device ?? undefined,
-    localDevice: ctx.localDevice,
-  })
+  // A peer shadow mirrors an agent that lives on another machine, so its row
+  // carries that machine's device label: an address is (name, device) on every
+  // bus. Every other loopback registration is this device and nothing else.
+  const deviceResult = data.role === PEER_SHADOW_ROLE && data.device != null
+    ? validatePeerDeviceLabel(data.device)
+    : resolveEffectiveDevice({
+      requestedDevice: data.device ?? undefined,
+      localDevice: ctx.localDevice,
+    })
   if ('error' in deviceResult) return reply.code(400).send({ error: deviceResult.error })
+
+  const purpose = normalizePurpose(data.purpose)
+  if ('error' in purpose) return reply.code(400).send({ error: purpose.error })
 
   let delivery: import('../lib/delivery-spec.js').DeliverySpec | undefined
   if (data.delivery !== undefined) {
@@ -270,6 +356,7 @@ async function handleRegister(ctx: RestCtx, req: FastifyRequest, reply: FastifyR
     name: data.name,
     team: data.team,
     role: data.role,
+    purpose: purpose.ok,
     device: deviceResult.ok,
     agent_type: agentTypeFromString(data.agent_type),
     agent_type_name: data.agent_type_name,
@@ -358,6 +445,14 @@ async function handleHeartbeat(ctx: RestCtx, req: FastifyRequest, reply: Fastify
   return reply.send({ ok: true })
 }
 
+async function handleBindCode(ctx: RestCtx, req: FastifyRequest, reply: FastifyReply): Promise<void> {
+  const parsed = bindCodeBodySchema.safeParse(req.body)
+  if (!parsed.success || !ctx.claudeBind) return reply.code(400).send({ error: 'invalid_request' })
+  const code = ctx.claudeBind.reissueCode(parsed.data.agent_id, parsed.data.bind_token)
+  if (!code) return reply.code(403).send({ error: 'bind_token_not_valid' })
+  return reply.send({ bind_code: code.code, expires_at: code.expiresAt })
+}
+
 async function handleWhoami(ctx: RestCtx, req: FastifyRequest, reply: FastifyReply): Promise<void> {
   const parsed = identityQuerySchema.safeParse(req.body)
   if (!parsed.success) {
@@ -374,6 +469,7 @@ async function handleWhoami(ctx: RestCtx, req: FastifyRequest, reply: FastifyRep
     name: row.name,
     team: row.team,
     role: row.role,
+    purpose: row.purpose,
     device: row.device,
     agent_type: row.agent_type,
     agent_type_name: row.agent_type_name,
@@ -418,8 +514,70 @@ export function mountRestApi(
       return reply.code(503).send({ error: 'storage_unavailable', detail: String((error as Error)?.message ?? error) })
     }
   })
+  // A commit hint for a process that relays mail it does not own a lease for
+  // (the peer bridge forwarding what local agents sent to mirrored remote
+  // agents). It carries no mail: the caller still reads /api/inbox, which stays
+  // the only authority. It returns as soon as any message commits after
+  // `after`, or at the timeout, so relaying costs one wait instead of a timer.
+  app.get('/api/arrivals/wait', async (req, reply) => {
+    const parsed = arrivalsWaitSchema.safeParse(req.query)
+    if (!parsed.success) return reply.code(400).send({ error: 'invalid_request' })
+    const hub = localArrivalHub(ctx.db)
+    const abort = new AbortController()
+    const onClose = () => { if (!reply.raw.writableEnded) abort.abort() }
+    reply.raw.once('close', onClose)
+    try {
+      const after = parsed.data.after
+      if (after === undefined || hub.version() !== after) return reply.send({ version: hub.version() })
+      await hub.wait(after, parsed.data.timeout_ms ?? 20000, abort.signal)
+      return reply.send({ version: hub.version() })
+    } finally {
+      reply.raw.removeListener('close', onClose)
+    }
+  })
   app.post('/api/register', (req, reply) => handleRegister(ctx, req, reply))
   app.post('/api/deregister', (req, reply) => handleDeregister(ctx, req, reply))
   app.post('/api/heartbeat', (req, reply) => handleHeartbeat(ctx, req, reply))
   app.post('/api/whoami', (req, reply) => handleWhoami(ctx, req, reply))
+  app.post('/api/bind-code', (req, reply) => handleBindCode(ctx, req, reply))
+  app.get('/api/owner-channel', (_req, reply) => reply.send({ owner_channel: readOwnerChannel(ctx.db) }))
+  app.post('/api/activity', async (req, reply) => {
+    const parsed = activityBodySchema.safeParse(req.body)
+    if (!parsed.success) return reply.code(400).send({ error: 'invalid_request', detail: parsed.error.issues.map(i => i.message).join('; ') })
+    const { agent_id, state, tool, source, state_at, tool_at } = parsed.data
+    if (!ctx.agents.getById(agent_id)) return reply.code(404).send({ error: 'unknown_agent' })
+    if (!state && !tool) return reply.code(400).send({ error: 'invalid_request', detail: 'state or tool is required' })
+    recordActivity(ctx.db, agent_id, { state, tool, source, state_at, tool_at })
+    return reply.send({ ok: true })
+  })
+  // For the peer bridge: which of the messages it delivered here have been read
+  // by their recipient, so it can tell the sending peer.
+  app.post('/api/messages/read-status', async (req, reply) => {
+    const parsed = readStatusBodySchema.safeParse(req.body)
+    if (!parsed.success) return reply.code(400).send({ error: 'invalid_request' })
+    return reply.send({ reads: readStatus(ctx.db, parsed.data.message_ids) })
+  })
+  // For the peer bridge: the tasks this daemon owns that are assigned to the
+  // agents of one peer device, so the bridge can keep their copies there.
+  app.post('/api/tasks/export', async (req, reply) => {
+    const parsed = taskExportBodySchema.safeParse(req.body)
+    if (!parsed.success || parsed.data.device === ctx.localDevice) return reply.code(400).send({ error: 'invalid_request' })
+    return reply.send({ copies: exportTaskCopies(ctx.db, parsed.data.device) })
+  })
+  // For the peer bridge: the read-only copies a peer owns, for this side's
+  // assignees. `device` is the label the bridge gave the authenticated peer.
+  app.post('/api/tasks/copies', async (req, reply) => {
+    const parsed = taskCopiesBodySchema.safeParse(req.body)
+    if (!parsed.success || parsed.data.device === ctx.localDevice) return reply.code(400).send({ error: 'invalid_request' })
+    return reply.send(applyTaskCopies(ctx.db, { ...parsed.data, localDevice: ctx.localDevice }))
+  })
+  // For the peer bridge: a peer reports its agent read a message sent here to
+  // that agent's mirror. reader_ids are the mirrors of that peer's agents.
+  app.post('/api/messages/peer-read', async (req, reply) => {
+    const parsed = peerReadBodySchema.safeParse(req.body)
+    if (!parsed.success) return reply.code(400).send({ error: 'invalid_request' })
+    const result = recordPeerRead(ctx.db, parsed.data)
+    if ('error' in result) return reply.code(result.error === 'unknown_message' ? 404 : 400).send(result)
+    return reply.send(result)
+  })
 }

@@ -8,6 +8,9 @@ const ackSchema = z.object({
   attempt_id: z.string().min(1).max(128),
   stage: z.enum(['host-queued', 'transport-written', 'inbox-consumed', 'held', 'refused', 'expired', 'unknown', 'failed']),
   observed_generation: z.number().int().positive().optional(),
+  // What the host took into the session: the message body itself, or a notice
+  // pointing at get_inbox. Only a delivered body makes the message read.
+  delivered: z.enum(['body', 'notice']).optional(),
 }).strict()
 const waitSchema = z.object({
   timeout_ms: z.coerce.number().int().min(0).max(20000).optional(),
@@ -47,9 +50,9 @@ export function mountLocalDeliveryApi(app: FastifyInstance, db: Database.Databas
     const parsed = ackSchema.safeParse(req.body)
     if (!parsed.success) return reply.code(400).send({ error: 'invalid_delivery_ack' })
     const accepted = parsed.data.observed_generation === undefined
-      ? store.acknowledge(auth.token, { attemptId: parsed.data.attempt_id, stage: parsed.data.stage })
+      ? store.acknowledge(auth.token, { attemptId: parsed.data.attempt_id, stage: parsed.data.stage, delivered: parsed.data.delivered })
       : store.observe(auth.token, { attemptId: parsed.data.attempt_id,
-        generation: parsed.data.observed_generation, stage: parsed.data.stage })
+        generation: parsed.data.observed_generation, stage: parsed.data.stage, delivered: parsed.data.delivered })
     if (!accepted) return reply.code(409).send({ error: 'stale_delivery_attempt' })
     hub.publish()
     return reply.send({ ok: true })

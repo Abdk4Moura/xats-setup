@@ -24,9 +24,10 @@ import { installOmp } from './lib/omp.mjs';
 import { installAgy, preflightAgyConfig } from './lib/agy.mjs';
 import { installBridge } from './lib/bridge.mjs';
 import { installPeer } from './lib/peer.mjs';
+import { overlayMembershipAnswers } from './lib/overlay-trust-detect.mjs';
 import { enablePeerService, disablePeerService, startPeerService, stopPeerService, restartPeerService, isPeerServiceEnabled } from './lib/peer-service.mjs';
 import { restartDaemon } from './lib/service.mjs';
-import { describeRun, writeManifest } from './lib/manifest.mjs';
+import { describeRun, writeManifest, mergeComponents } from './lib/manifest.mjs';
 import { reset } from './lib/reset.mjs';
 import { BASE_URL as DEFAULT_BASE, PORT as DEFAULT_PORT } from './lib/constants.mjs';
 import { ensureDir } from './lib/log.mjs';
@@ -123,6 +124,11 @@ Options:
 
 Components: ${ALL.join(', ')}  (harness is deprecated alias for opencode,mimocode,pi)
 Agents: ${AGENTS.join(', ')} — pick any subset (default: all). Example: --only=daemon,service,pi
+
+Owner messages (signed by the owner's key, verified by every device that pinned it):
+  npx xats-setup owner init     make the owner key on an owner device
+  npx xats-setup owner pin <f>  pin the owner's public key on any device
+  npx xats-setup owner send --to name:device <text>   send a signed owner message
 
 Peer networking (installed with the peer component; listener remains off until opted in):
   npx xats-setup peer run       start HTTPS + mDNS in the foreground
@@ -238,6 +244,12 @@ async function promptResetConfirm(components, paths) {
 
 async function main() {
   const argv = process.argv.slice(2);
+  if (argv[0] === 'owner') {
+    const { runOwnerCli } = await import('./lib/owner-cli.mjs');
+    try { process.exitCode = await runOwnerCli(argv.slice(1)); }
+    catch (error) { console.error(`owner: ${error.message}`); process.exitCode = 1; }
+    return;
+  }
   if (argv[0] === 'peer') {
     const paths = getPaths();
     const entry = path.join(paths.xatsRoot, 'peer', 'peer.mjs');
@@ -456,6 +468,19 @@ async function main() {
         peerServiceStatus = 'updated (restart failed)';
         log.warn('peer runtime updated but the enabled peer service could not be restarted');
       }
+    } else if (!isDry()) {
+      // Zero config: an overlay that can say which devices are this network's
+      // (tunlion, tailscale) is the opt-in. The listener binds the overlay
+      // address only, and trusts only that overlay's members.
+      const overlay = await overlayMembershipAnswers(path.join(paths.xatsRoot, 'peer'));
+      if (overlay.answers) {
+        try {
+          enablePeerService(paths);
+          peerServiceStatus = `enabled (${overlay.provider} members)`;
+        } catch (error) {
+          log.warn(`peer service not enabled: ${error.message}`);
+        }
+      } else if (overlay.hint) log.info(overlay.hint);
     }
     setStepStatus('peer','done',peerServiceStatus);
   } else setStepStatus('peer','skip','skipped');
@@ -483,7 +508,7 @@ async function main() {
       version: VERSION,
       updatedAt: new Date().toISOString(),
       platform: process.platform,
-      components: [...opts.components],
+      components: mergeComponents(prior?.components, [...opts.components], ALL),
       daemonEntry: lay ? lay.entry : null,
       port,
       label: readLabelFile(paths),

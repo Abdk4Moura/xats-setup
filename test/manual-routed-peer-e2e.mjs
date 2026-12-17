@@ -8,6 +8,7 @@ import { spawn, execFileSync } from 'node:child_process';
 import { once } from 'node:events';
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
+import { guardNamespaces } from './helpers/netns-teardown.mjs';
 
 if (process.platform !== 'linux' || typeof process.getuid !== 'function' || process.getuid() !== 0) {
   throw new Error('routed_namespace_e2e_requires_linux_root');
@@ -33,7 +34,6 @@ const gwB = `10.246.${octet}.1`;
 const daemonPort = 9237;
 const daemonChildren = [];
 const cliChildren = [];
-const namespaceNames = [];
 let workerA;
 let workerB;
 const base = fs.mkdtempSync(path.join(os.tmpdir(), 'xats-routed-peer-e2e-'));
@@ -85,16 +85,6 @@ async function stopChild(child) {
   }
 }
 
-async function daemonHealth(namespace) {
-  const js = `try { const r = await fetch('http://127.0.0.1:${daemonPort}/health', { signal: AbortSignal.timeout(500) }); process.stdout.write(r.ok ? 'ready' : 'not-ready'); } catch { process.exit(1); }`;
-  const output = execFileSync('ip', ['netns', 'exec', namespace, process.execPath, '--input-type=module', '-e', js], {
-    encoding: 'utf8',
-    timeout: 1500,
-    stdio: ['ignore', 'pipe', 'ignore'],
-  });
-  return output.trim() === 'ready';
-}
-
 async function startDaemon(namespace, id, dir) {
   fs.mkdirSync(dir, { recursive: true });
   const started = spawnInNamespace(namespace, [
@@ -102,10 +92,13 @@ async function startDaemon(namespace, id, dir) {
     '--db', path.join(dir, 'data.db'), '--pid-file', path.join(dir, 'daemon.pid'), '--device', id,
   ], { env: { ...process.env, CROSS_AGENT_TEAMS_MCP_HOME: dir } });
   daemonChildren.push(started.child);
+  // Ready is the daemon's own line, printed once it is listening. Probing
+  // /health from inside the namespace meant a fresh Node process per poll,
+  // killed after 1.5 s; on a loaded machine Node did not even boot in that
+  // time, so every probe failed and the wait ran out with a healthy daemon.
   await waitFor(async () => {
     if (started.child.exitCode !== null) throw new Error(started.stderr.join('') || `daemon_${id}_exited`);
-    try { return await daemonHealth(namespace); }
-    catch { return false; }
+    return started.stdout.join('').includes(`listening on 127.0.0.1:${daemonPort} `);
   });
   return started;
 }
@@ -187,7 +180,6 @@ function pendingId(output) {
 async function configureNetwork() {
   for (const namespace of [nsA, nsB, nsRouter]) {
     ip(['netns', 'add', namespace]);
-    namespaceNames.push(namespace);
     ip(['-n', namespace, 'link', 'set', 'lo', 'up']);
   }
   ip(['link', 'add', vA, 'type', 'veth', 'peer', 'name', rA]);
@@ -218,6 +210,10 @@ async function configureNetwork() {
   return { routeAtoB, routeBtoA };
 }
 
+// Before anything exists: whatever ends this process (a signal, SIGKILL, a
+// crash), its namespaces, their processes and the scratch directory go too.
+const teardown = guardNamespaces({ namespaces: [nsA, nsB, nsRouter], links: [vA, rA, vB, rB], dir: base });
+
 let networkRoutes;
 try {
   networkRoutes = await configureNetwork();
@@ -236,6 +232,11 @@ try {
   assert.ok(readyA.endpoints.every((url) => !/127\.0\.0\.1|\[::1\]/.test(url)), `left peer exposes no loopback endpoint: ${readyA.endpoints}`);
   assert.ok(readyB.endpoints.every((url) => !/127\.0\.0\.1|\[::1\]/.test(url)), `right peer exposes no loopback endpoint: ${readyB.endpoints}`);
   const routerBefore = { [rA]: linkBytes(nsRouter, rA), [rB]: linkBytes(nsRouter, rB) };
+  // For the teardown test: everything is up; say what exists, then go on.
+  if (process.env.XATS_ROUTED_E2E_READY_FILE) {
+    const pids = [nsA, nsB, nsRouter].flatMap((namespace) => ip(['netns', 'pids', namespace]).split(/\s+/).filter(Boolean).map(Number));
+    fs.writeFileSync(process.env.XATS_ROUTED_E2E_READY_FILE, JSON.stringify({ namespaces: [nsA, nsB, nsRouter], links: [vA, vB], pids, base }));
+  }
 
   await workerA.request('api', { method: 'POST', path: '/api/register', body: { name: 'alice', team: 'default', role: 'worker', agent_type: 'custom' } });
   await workerB.request('api', { method: 'POST', path: '/api/register', body: { name: 'bob', team: 'default', role: 'worker', agent_type: 'custom' } });
@@ -258,12 +259,12 @@ try {
   const shadow = await waitFor(async () => {
     await workerA.request('sync');
     const roster = await workerA.request('api', { path: '/api/agents/all' });
-    return roster.agents.find((agent) => agent.agent_type_name === 'xats-peer-shadow' && agent.name.endsWith('_bob'));
+    return roster.agents.find((agent) => agent.agent_type_name === 'xats-peer-shadow' && agent.name === 'bob');
   });
   await workerA.request('api', {
     method: 'POST',
     path: '/api/send',
-    body: { from: { team: 'default', name: 'alice' }, to: { team: 'default', name: shadow.name }, subject: 'routed peer E2E', body: 'message across two routed namespaces' },
+    body: { from: { team: 'default', name: 'alice' }, to: { team: 'default', name: `${shadow.name}:${shadow.device}` }, subject: 'routed peer E2E', body: 'message across two routed namespaces' },
   });
   const delivered = await waitFor(async () => {
     await workerA.request('sync');
@@ -293,11 +294,6 @@ try {
   await workerB?.stop().catch(() => {});
   for (const child of cliChildren) await stopChild(child);
   for (const child of daemonChildren) await stopChild(child);
-  for (const namespace of namespaceNames.reverse()) {
-    try { ip(['netns', 'del', namespace]); } catch { /* best effort */ }
-  }
-  for (const interfaceName of [vA, rA, vB, rB]) {
-    try { ip(['link', 'del', interfaceName]); } catch { /* already removed with namespace */ }
-  }
-  fs.rmSync(base, { recursive: true, force: true });
+  // Anything a graceful stop missed, then the namespaces, links and scratch dir.
+  teardown.cleanup();
 }

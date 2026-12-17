@@ -1,3 +1,4 @@
+import './helpers/hermetic.mjs';
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
@@ -5,7 +6,7 @@ import net from 'node:net'
 import os from 'node:os'
 import path from 'node:path'
 import { spawn } from 'node:child_process'
-import { fileURLToPath } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js'
 
@@ -33,12 +34,14 @@ async function fixture(fn, env = {}) {
   fs.copyFileSync(cli, path.join(dir, 'cli.js'))
   const port = await freePort()
   const base = `http://127.0.0.1:${port}`
-  const proc = spawn(process.execPath, [path.join(dir, 'cli.js'), 'daemon', '--port', String(port), '--device', 'bind-test', '--db', path.join(dir, 'state.db'), '--pid-file', path.join(dir, 'daemon.pid'), '--no-loopback-companion'], {
-    env: { ...process.env, ...env, CROSS_AGENT_TEAMS_MCP_HOME: dir }, stdio: ['ignore', 'pipe', 'pipe'],
-  })
+  let proc = null
   let stderr = ''
-  proc.stderr.on('data', chunk => { stderr += chunk.toString() })
-  try {
+  const start = async (startEnv) => {
+    stderr = ''
+    proc = spawn(process.execPath, [path.join(dir, 'cli.js'), 'daemon', '--port', String(port), '--device', 'bind-test', '--db', path.join(dir, 'state.db'), '--pid-file', path.join(dir, 'daemon.pid'), '--no-loopback-companion'], {
+      env: { ...process.env, ...startEnv, CROSS_AGENT_TEAMS_MCP_HOME: dir }, stdio: ['ignore', 'pipe', 'pipe'],
+    })
+    proc.stderr.on('data', chunk => { stderr += chunk.toString() })
     const deadline = Date.now() + 15000
     while (Date.now() < deadline) {
       if (proc.exitCode !== null) throw Error(`daemon exited ${proc.exitCode}: ${stderr}`)
@@ -46,10 +49,19 @@ async function fixture(fn, env = {}) {
       await new Promise(resolve => setTimeout(resolve, 100))
     }
     assert.equal((await fetch(`${base}/health`)).status, 200, `daemon startup: ${stderr}`)
-    return await fn(base)
-  } finally {
+  }
+  const stop = async () => {
+    if (!proc) return
     proc.kill('SIGKILL')
     await new Promise(resolve => { if (proc.exitCode !== null || proc.signalCode !== null) resolve(); else proc.once('exit', resolve) })
+    fs.rmSync(path.join(dir, 'daemon.pid'), { force: true })
+  }
+  try {
+    await start(env)
+    // `restart(env)`: the same database and port under a new environment.
+    return await fn(base, { restart: async (nextEnv = {}) => { await stop(); await start(nextEnv) } })
+  } finally {
+    await stop()
     fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 })
   }
 }
@@ -110,19 +122,26 @@ test('Claude first MCP call binds exactly its hook identity; resumes keep mailbo
   })
 })
 
- test('TTL reaper marks a keyed Claude row offline and resume keeps its mailbox identity', { timeout: 60000, skip: !deps || !fs.existsSync(cli) }, async () => {
-  await fixture(async base => {
+ // The reaper half runs with a 100 ms TTL; the resume half runs on the same
+// database under the normal TTL. One daemon with a 100 ms TTL for both halves
+// also reaped the resumed row before the MCP client reached get_inbox whenever
+// the machine was busy (a 403 on the MCP POST): a timing window, not a check.
+test('TTL reaper marks a keyed Claude row offline and resume keeps its mailbox identity', { timeout: 60000, skip: !deps || !fs.existsSync(cli) }, async () => {
+  await fixture(async (base, { restart }) => {
     const original = await post(base, '/api/register', { name: 'claude-resume', team: 'default', agent_type: 'claude-code', session_key: 'resume-key', bind_mcp: true })
     assert.equal(original.status, 200)
-    await new Promise(resolve => setTimeout(resolve, 400))
-    const agents = await (await fetch(`${base}/api/agents?team=default`)).json()
-    const row = agents.agents.find(agent => agent.agent_id === original.data.agent_id)
-    assert.equal(row?.online, false)
+    // Wait for the reaper itself, not for a guessed interval.
+    for (let offline = false; !offline;) {
+      await new Promise(resolve => setTimeout(resolve, 50))
+      const agents = await (await fetch(`${base}/api/agents?team=default`)).json()
+      offline = agents.agents.find(agent => agent.agent_id === original.data.agent_id)?.online === false
+    }
     // TTL expiry revokes the capability; it cannot bind after offline transition.
     const oldClient = await mcpClient(base)
     try {
       await assert.rejects(() => oldClient.client.callTool({name:'get_inbox', arguments:{xats_bind_token:original.data.bind_token}}))
     } finally { await oldClient.close() }
+    await restart({})
     const resumed = await post(base, '/api/register', { name: 'claude-resume', team: 'default', agent_type: 'claude-code', session_key: 'resume-key', bind_mcp: true })
     assert.equal(resumed.status, 200)
     assert.equal(resumed.data.agent_id, original.data.agent_id)
@@ -196,4 +215,62 @@ test('xats_bind claims a session with a short code, which is then spent', { time
       await Promise.allSettled([claimer.close(), bystander.close()])
     }
   })
+})
+
+// A daemon restart drops every MCP session's binding. With several Claude
+// sessions on the host, the daemon used to refuse to rebind any of them and
+// each session saw unknown_agent until it was re-bound by hand. The reconnecting
+// session is now matched to its identity by the process that opened the
+// loopback connection (the recorded Claude process or a child of it).
+test('after a daemon restart each of several Claude sessions keeps its own identity without re-binding', { timeout: 90000, skip: !deps || !fs.existsSync(cli) }, async () => {
+  const sdk = path.join(root, 'node_modules', '@modelcontextprotocol', 'sdk', 'dist', 'esm', 'client')
+  const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'xats-rebind-'))
+  // A stand-in for a Claude process: it waits, then its child makes the MCP
+  // calls, as Claude Code's MCP client does from inside the Claude process tree.
+  fs.writeFileSync(path.join(scratch, 'mcp-call.mjs'), `
+import { Client } from ${JSON.stringify(pathToFileURL(path.join(sdk, 'index.js')).href)}
+import { StreamableHTTPClientTransport } from ${JSON.stringify(pathToFileURL(path.join(sdk, 'streamableHttp.js')).href)}
+const client = new Client({ name: 'claude-code', version: '0' })
+await client.connect(new StreamableHTTPClientTransport(new URL(process.argv[2] + '/mcp')))
+const r = await client.callTool({ name: 'get_inbox', arguments: {} })
+process.stdout.write(r.content[0].text)
+await client.close()
+`)
+  fs.writeFileSync(path.join(scratch, 'holder.mjs'), `
+import { spawn } from 'node:child_process'
+process.stdin.once('data', (base) => {
+  const c = spawn(process.execPath, [${JSON.stringify(path.join(scratch, 'mcp-call.mjs'))}, String(base).trim()], { stdio: ['ignore', 'inherit', 'inherit'] })
+  c.on('exit', (code) => process.exit(code ?? 1))
+})
+`)
+  const holders = []
+  const holder = () => {
+    const p = spawn(process.execPath, [path.join(scratch, 'holder.mjs')], { stdio: ['pipe', 'pipe', 'pipe'] })
+    let out = ''
+    p.stdout.on('data', (c) => { out += c })
+    holders.push(p)
+    return { pid: p.pid, call: (base) => new Promise((resolve) => { p.on('exit', () => resolve(JSON.parse(out || '{}'))); p.stdin.end(`${base}\n`) }) }
+  }
+  try {
+    await fixture(async (base, { restart }) => {
+      const a = holder()
+      const b = holder()
+      const alice = await post(base, '/api/register', { name: 'claude-alice', team: 'default', agent_type: 'claude-code', session_key: 'sess-alice', ui_pid: a.pid })
+      const bob = await post(base, '/api/register', { name: 'claude-bob', team: 'default', agent_type: 'claude-code', session_key: 'sess-bob', ui_pid: b.pid })
+      assert.equal(alice.status, 200); assert.equal(bob.status, 200)
+      await post(base, '/api/register', { name: 'sender', team: 'default', agent_type: 'custom' })
+      await post(base, '/api/send', { from: { team: 'default', name: 'sender' }, to: { agent_id: alice.data.agent_id }, body: 'for alice', auto_poke: false })
+      await post(base, '/api/send', { from: { team: 'default', name: 'sender' }, to: { agent_id: bob.data.agent_id }, body: 'for bob', auto_poke: false })
+      await restart({})
+      const atA = await a.call(base)
+      assert.equal(atA.error, undefined, JSON.stringify(atA))
+      assert.deepEqual(atA.messages.map((m) => m.body), ['for alice'])
+      const atB = await b.call(base)
+      assert.equal(atB.error, undefined, JSON.stringify(atB))
+      assert.deepEqual(atB.messages.map((m) => m.body), ['for bob'])
+    })
+  } finally {
+    for (const p of holders) { try { p.kill() } catch { /* gone */ } }
+    fs.rmSync(scratch, { recursive: true, force: true })
+  }
 })

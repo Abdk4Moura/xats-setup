@@ -77,6 +77,8 @@ export interface AddressableAgent {
   agent_id: string
   name: string
   device: string
+  /** Reachable now; decides between several holders of one bare name. */
+  live?: boolean
 }
 
 export interface AddressCandidate {
@@ -97,9 +99,9 @@ export type AddressResolution =
  *
  * - `name [ref]` (or a bare `[ref]`) is authoritative: a ref identifies exactly
  *   one durable identity even after a rename or from another device.
- * - A bare name resolves only when unambiguous. Preferring a device is allowed
- *   because it is a deterministic local-first rule, not a silent pick between
- *   equals; anything still ambiguous is refused with the candidates.
+ * - A bare name resolves to its unique holder on any device, else to its
+ *   unique live holder; anything still ambiguous is refused with the
+ *   candidates. No device is preferred.
  */
 export function resolveAgentAddress(
   raw: string,
@@ -144,9 +146,12 @@ export function resolveAgentAddress(
     return { ok: true, agent_id: only.agent_id, name: only.name, device: only.device,
       ref: refs.get(only.agent_id)!, via: 'name' }
   }
-  const local = opts.localDevice === undefined ? [] : named.filter((row) => row.device === opts.localDevice)
-  if (local.length === 1) {
-    const only = local[0]
+  // Several holders: the unique live one wins, on whatever device it is. A
+  // device is never preferred silently; two live holders are refused with the
+  // candidates so the sender picks `name:device` or `name [ref]`.
+  const live = named.filter((row) => row.live === true)
+  if (live.length === 1) {
+    const only = live[0]
     return { ok: true, agent_id: only.agent_id, name: only.name, device: only.device,
       ref: refs.get(only.agent_id)!, via: 'name' }
   }

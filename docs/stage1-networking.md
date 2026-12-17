@@ -56,7 +56,7 @@ Malformed/oversized input, unsupported versions, unknown peer keys, stale timest
 - `lib/peer-identity.mjs`, `lib/peer-pairing.mjs`, and `lib/peer-tls.mjs` implement Ed25519 identity, expiring signed invites bound to an HTTPS endpoint/certificate, one-use pairing proofs, explicit approve/deny/revoke state, pinned TLS identities, and owner-only persistence.
 - `lib/peer-transport.mjs` is the isolated HTTPS peer listener/client with signed requests, TLS pin verification, replay protection, request limits, and authenticated roster/message handlers.
 - `lib/mdns-discovery.mjs` advertises/browses candidate-only records through pinned `bonjour-service`; `lib/peer-runtime.mjs` starts it alongside the peer listener and loopback control API.
-- `lib/peer-federation.mjs` synchronizes sanitized rosters, creates namespaced local shadow agents, forwards messages over paired HTTPS, maintains retry cursors and a persistent duplicate-delivery ledger, and stops routing immediately on revocation.
+- `lib/peer-federation.mjs` synchronizes sanitized rosters, mirrors each remote agent as a local shadow under its real name and its machine's device label (so `name:device` addresses it on every bus), forwards on local arrival rather than on the sync tick, forwards messages over paired HTTPS, maintains retry cursors and a persistent duplicate-delivery ledger, and stops routing immediately on revocation.
 - `lib/peer.mjs` installs the runtime in `~/.xats/peer`; `lib/peer-service.mjs` manages explicit user-service enable/start/stop/disable on systemd, launchd, and Windows Scheduled Tasks. A fresh install never enables the network service.
 
 ## Reproducible network-flow checks

@@ -1,3 +1,4 @@
+import './helpers/hermetic.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -19,17 +20,17 @@ const tmp = (t) => {
   return dir;
 };
 
-test('defaults are conservative', () => {
+test('defaults are conservative: auto trusts only an overlay membership answer, else manual', () => {
   const cfg = defaultPeerConfig();
-  assert.equal(cfg.autoApprove, 'manual');
+  assert.equal(cfg.autoApprove, 'auto');
   assert.equal(cfg.overlay, 'auto');
 });
 
 test('a corrupt or missing file never blocks startup', (t) => {
   const dir = tmp(t);
-  assert.equal(loadPeerConfig(dir).autoApprove, 'manual');
+  assert.equal(loadPeerConfig(dir).autoApprove, 'auto');
   fs.writeFileSync(path.join(dir, 'config.json'), '{ not json');
-  assert.equal(loadPeerConfig(dir).autoApprove, 'manual');
+  assert.equal(loadPeerConfig(dir).autoApprove, 'auto');
 });
 
 test('unknown policy values fall back to manual, not to permissive', () => {

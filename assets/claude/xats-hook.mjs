@@ -13,6 +13,9 @@
 // Modes:
 //   start  register this session on the xats bus
 //   end    deregister this session
+//   rebind PostToolUse on xats tools: when one reports the session unbound,
+//          mint a fresh bind code from this session's private token and hand
+//          it to the model, so recovery never depends on an old code
 //
 // Liveness: the initial SessionStart registration sets last_seen. After that,
 // the MCP-connected Claude Code agent is kept alive by touchIfRegistered on
@@ -208,6 +211,9 @@ async function start() {
   // as the Pi and opencode adapters do.
   const body = { name: id.name, team: TEAM, agent_type: 'claude-code', session_key: id.sessionKey ?? undefined, name_mode: id.mode, bind_mcp: Boolean(id.sessionKey) };
   if (id.delivery) body.delivery = id.delivery;
+  // What this session is for ("lifecycle lane"), shown to other agents and
+  // carried to other devices. Unset keeps the label the identity already has.
+  if (process.env.XATS_PURPOSE !== undefined) body.purpose = process.env.XATS_PURPOSE;
   // Interactive sessions only: job hooks carry their own delivery and do not
   // recover through register_agent. Omit rather than guess when the ancestor
   // chain does not identify a claude process.
@@ -262,7 +268,10 @@ async function start() {
         additionalContext: [
           '<xats-session>',
           `You are registered on the xats (cross-agent-teams) bus as "${resp.name ?? id.name}"${resp.team ? ` on team ${resp.team}` : ''}.`,
-          `If any xats tool reports unknown_agent, call xats_bind with code ${code} once. The code is single use, expires in 15 minutes, and is never something to ask the user for.`,
+          `If any xats tool reports unknown_agent, call xats_bind with code ${code} once. The code is single use and expires in 15 minutes; when it is spent or expired, a fresh one is given to you right after the failing xats call. Never ask the user for a code.`,
+          ...(body.purpose === undefined
+            ? ['Once you know what this session is for, call set_purpose with a short label (for example "lifecycle lane") so other agents can tell lanes apart.']
+            : []),
           '</xats-session>',
         ].join('\n'),
       },
@@ -286,10 +295,42 @@ async function end() {
   }
 }
 
+// An xats tool result that means "this MCP session is not bound".
+function reportsUnbound(response) {
+  let text = '';
+  try { text = typeof response === 'string' ? response : JSON.stringify(response ?? ''); } catch { return false; }
+  return /unknown_agent|xats_bind failed|capability_not_bound|not bound to an agent/.test(text);
+}
+
+async function rebind() {
+  const evt = await readEvent();
+  if (!/^mcp__cross-agent-teams__/.test(String(evt.tool_name || ''))) return;
+  if (!reportsUnbound(evt.tool_response)) return;
+  const id = identity(evt);
+  if (!id.sessionKey || id.delivery) return; // jobs carry no MCP bind token
+  let agentId = '';
+  let token = '';
+  try {
+    agentId = fs.readFileSync(idFileFor(id.tag), 'utf8').trim();
+    token = fs.readFileSync(bindFileFor(id.tag), 'utf8').trim();
+  } catch { return; }
+  if (!agentId || !/^[0-9a-f]{64}$/.test(token)) return;
+  const resp = await post('/api/bind-code', { agent_id: agentId, bind_token: token });
+  const code = typeof resp?.bind_code === 'string' ? resp.bind_code.trim() : '';
+  if (!/^[A-Z0-9]{4}-[A-Z0-9]{4}$/.test(code)) return;
+  process.stdout.write(JSON.stringify({
+    hookSpecificOutput: {
+      hookEventName: 'PostToolUse',
+      additionalContext: `<xats-session>This session's xats binding was lost. Call xats_bind with code ${code} once, then retry. Do not register a new name.</xats-session>`,
+    },
+  }));
+}
+
 (async () => {
   try {
     if (MODE === 'start') await start();
     else if (MODE === 'end') await end();
+    else if (MODE === 'rebind') await rebind();
     else process.exit(0);
   } catch {
     // A hook must never surface an error into the session.

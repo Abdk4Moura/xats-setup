@@ -1,3 +1,4 @@
+import './helpers/hermetic.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -90,4 +91,25 @@ test('ordinary rerun refuses a tracked downgrade without changing installation f
   assert.notEqual(result.status, 0);
   assert.match(result.stdout + result.stderr, /--allow-downgrade/);
   assert.deepEqual(snapshot(f.home), before);
+});
+
+// The manifest records what xats-setup installed on this box. A run that
+// installs one component must not forget the ones an earlier run installed.
+test('a partial rerun keeps the components earlier runs installed in the manifest', { timeout: 30000 }, async t => {
+  const f = await fixture(t);
+  const version = JSON.parse(fs.readFileSync(path.join(repo, 'package.json'), 'utf8')).version;
+  fs.writeFileSync(path.join(f.home, '.xats/manifest.json'), JSON.stringify({ version, components: ['pi', 'opencode'] }) + '\n');
+  const result = f.run(['--only=claude', '--yes', '--no-ephemeral']);
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  const manifest = JSON.parse(fs.readFileSync(path.join(f.home, '.xats/manifest.json'), 'utf8'));
+  assert.deepEqual(manifest.components, ['claude', 'pi', 'opencode']);
+});
+
+test('a partial reset takes only its components out of the manifest', { timeout: 30000 }, async t => {
+  const f = await fixture(t);
+  const version = JSON.parse(fs.readFileSync(path.join(repo, 'package.json'), 'utf8')).version;
+  fs.writeFileSync(path.join(f.home, '.xats/manifest.json'), JSON.stringify({ version, components: ['claude', 'pi', 'opencode'] }) + '\n');
+  const result = f.run(['reset', '--only=pi', '--yes', '--no-ephemeral']);
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(f.home, '.xats/manifest.json'), 'utf8')).components, ['claude', 'opencode']);
 });

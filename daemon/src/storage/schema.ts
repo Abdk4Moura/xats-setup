@@ -1,5 +1,8 @@
 import type Database from 'better-sqlite3'
+import { dropUnprovenHostReceipts } from './coordination.js'
+import { mergeSplitIdentities } from './merge-split-identities.js'
 import { initLocalDeliverySchema } from './local-delivery.js'
+import { initCoordinationSchema } from './coordination-schema.js'
 
 const DDL = [
   `CREATE TABLE IF NOT EXISTS events (
@@ -258,6 +261,15 @@ function migrateAgentsBindingLostColumn(db: Database.Database): void {
   }
 }
 
+// W2: a free-text purpose label per identity ("lifecycle lane"), shown in
+// list_agents and carried to peer shadows. Additive; NULL means unset.
+function migrateAgentsPurposeColumn(db: Database.Database): void {
+  const cols = new Set(
+    (db.prepare('PRAGMA table_info(agents)').all() as { name: string }[]).map((c) => c.name),
+  )
+  if (!cols.has('purpose')) db.exec('ALTER TABLE agents ADD COLUMN purpose TEXT')
+}
+
 function dropLegacyTaskContractTables(db: Database.Database): void {
   db.exec(`DROP TABLE IF EXISTS tasks`)
   db.exec(`DROP TABLE IF EXISTS contracts`)
@@ -266,7 +278,7 @@ function dropLegacyTaskContractTables(db: Database.Database): void {
 
 export function applySchema(
   db: Database.Database,
-  opts: { localDevice?: string } = {}
+  opts: { localDevice?: string; unrecordedPriorDevice?: string } = {}
 ): void {
   for (const sql of DDL) db.exec(sql)
   dropLegacyTaskContractTables(db)
@@ -277,7 +289,67 @@ export function applySchema(
   // Schema initialization must never consume mail; actual inbox reads do that.
   migrateClaudeBindCodeColumns(db)
   migrateAgentsBindingLostColumn(db)
+  migrateAgentsPurposeColumn(db)
   initLocalDeliverySchema(db)
+  initCoordinationSchema(db)
+  dropUnprovenHostReceipts(db)
+  if (opts.localDevice !== undefined) relabelLocalDevice(db, opts.localDevice, opts.unrecordedPriorDevice)
+  mergeSplitIdentities(db)
+  migrateOwnerChannel(db)
+}
+
+/**
+ * Keep every local identity when this daemon's device label changes.
+ *
+ * Identity is the session key and agent_id, not the label: the label is how
+ * other machines address this bus. Rows are keyed by (device, team, name), so a
+ * new label would otherwise strand every local mailbox under the old one (no
+ * session could reclaim its row, no capability could bind). The daemon records
+ * the label it last ran under and moves exactly those rows to the new label.
+ * A row that would collide with one already under the new label is a real
+ * conflict and stops startup rather than merging two mailboxes.
+ */
+export function relabelLocalDevice(
+  db: Database.Database,
+  localDevice: string,
+  unrecordedPriorDevice?: string,
+): { from: string; moved: number } | null {
+  db.exec(`CREATE TABLE IF NOT EXISTS daemon_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)`)
+  // A database from before the label was recorded was written under the label
+  // that daemon derived itself (unless it ran with --device, which cannot be
+  // recovered and leaves those rows where they are).
+  const recorded = db.prepare(`SELECT value FROM daemon_meta WHERE key='local_device'`).get() as { value: string } | undefined
+  const prior = recorded ?? (unrecordedPriorDevice !== undefined &&
+    db.prepare(`SELECT 1 FROM agents WHERE device = ? LIMIT 1`).get(unrecordedPriorDevice)
+    ? { value: unrecordedPriorDevice } : undefined)
+  const record = db.prepare(
+    `INSERT INTO daemon_meta(key, value) VALUES ('local_device', ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value`
+  )
+  if (!prior) {
+    record.run(localDevice)
+    return null
+  }
+  if (prior.value === localDevice) {
+    if (!recorded) record.run(localDevice)
+    return null
+  }
+  let moved = 0
+  db.transaction(() => {
+    const conflict = db.prepare(
+      `SELECT old.team AS team, old.name AS name FROM agents old
+       JOIN agents cur ON cur.device = ? AND cur.team = old.team AND cur.name = old.name
+       WHERE old.device = ? LIMIT 1`
+    ).get(localDevice, prior.value) as { team: string; name: string } | undefined
+    if (conflict) {
+      throw new Error(
+        `device relabel blocked: (${conflict.team}, ${conflict.name}) exists under both ${prior.value} and ${localDevice}`
+      )
+    }
+    moved = db.prepare(`UPDATE agents SET device = ? WHERE device = ?`).run(localDevice, prior.value).changes
+    record.run(localDevice)
+  })()
+  console.log(`device label changed ${prior.value} -> ${localDevice}: kept ${moved} local identities`)
+  return { from: prior.value, moved }
 }
 
 // The bind code lets the MODEL claim a session (a tool call it authored, which
@@ -290,4 +362,41 @@ function migrateClaudeBindCodeColumns(db: Database.Database): void {
   if (!cols.has('code_hash')) db.exec('ALTER TABLE claude_bind_capabilities ADD COLUMN code_hash TEXT')
   if (!cols.has('code_expires_at')) db.exec('ALTER TABLE claude_bind_capabilities ADD COLUMN code_expires_at TEXT')
   db.exec('CREATE UNIQUE INDEX IF NOT EXISTS idx_claude_bind_code_hash ON claude_bind_capabilities(code_hash) WHERE code_hash IS NOT NULL')
+}
+
+// The owner channel (W3): a human reachable through a relaying session, owner
+// signatures checked per receiver, and adopted names kept alive by the session
+// that adopted them. Every addition is idempotent.
+function migrateOwnerChannel(db: Database.Database): void {
+  const columns = (table: string) => new Set(
+    (db.prepare(`PRAGMA table_info(${table})`).all() as { name: string }[]).map((c) => c.name),
+  )
+  const msg = columns('messages')
+  // Where answers to this message go, as "name:device" (team is the message's).
+  if (!msg.has('reply_to')) db.exec('ALTER TABLE messages ADD COLUMN reply_to TEXT')
+  // 'owner' when the sender says it carries the owner's words.
+  if (!msg.has('relayed_for')) db.exec('ALTER TABLE messages ADD COLUMN relayed_for TEXT')
+  // The signed envelope as received, so a peer forwarder can pass it on and
+  // the next receiver verifies it again itself.
+  if (!msg.has('owner_envelope')) db.exec('ALTER TABLE messages ADD COLUMN owner_envelope TEXT')
+  // This daemon's verdict: 'verified' or 'unverified', with the reason.
+  if (!msg.has('owner_status')) db.exec('ALTER TABLE messages ADD COLUMN owner_status TEXT')
+  if (!msg.has('owner_reason')) db.exec('ALTER TABLE messages ADD COLUMN owner_reason TEXT')
+  // An adopted name is kept alive by the session identity that adopted it.
+  if (!columns('agents').has('keeper_agent_id')) db.exec('ALTER TABLE agents ADD COLUMN keeper_agent_id TEXT')
+  db.exec('CREATE INDEX IF NOT EXISTS idx_agents_keeper ON agents(keeper_agent_id) WHERE keeper_agent_id IS NOT NULL')
+  // Who relays the owner right now. One row: the owner is one person.
+  db.exec(`CREATE TABLE IF NOT EXISTS owner_channel (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    team TEXT NOT NULL,
+    relay TEXT NOT NULL,
+    verified INTEGER NOT NULL DEFAULT 0,
+    source TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  )`)
+  // Owner nonces this daemon accepted, so one signature authorises one message.
+  db.exec(`CREATE TABLE IF NOT EXISTS owner_nonces (
+    nonce TEXT PRIMARY KEY,
+    accepted_at TEXT NOT NULL
+  )`)
 }

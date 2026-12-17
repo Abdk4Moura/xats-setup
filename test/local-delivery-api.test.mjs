@@ -1,3 +1,4 @@
+import './helpers/hermetic.mjs';
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
@@ -25,6 +26,7 @@ async function fixture(t) {
     export { EventsOutbox } from './daemon/src/storage/events-outbox.ts';
     export { GetDeliveryStatusService } from './daemon/src/mcp/delivery-status.ts';
     export { GetInboxService } from './daemon/src/mcp/get-inbox.ts';
+    export { applySchema } from './daemon/src/storage/schema.ts';
   `, resolveDir: root, loader: 'ts' }, outfile: bundle, bundle: true, platform: 'node', format: 'esm', packages: 'external', logLevel: 'silent' })
   const services = await import(pathToFileURL(bundle).href)
   const { buildServer } = services
@@ -56,8 +58,12 @@ test('default hook and mod deliver through the real daemon without a feature fla
   mod.reset()
   t.after(() => { mod.reset(); fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }) })
   const base = await f.app.listen({ port: 0, host: '127.0.0.1' })
+  // A messaging socket is set on purpose (as inside a real Claude Code session,
+  // where this test first failed): the optional native bridge cannot start in
+  // this host stub, and that must not cost connected local delivery.
   const env = { ...process.env, HOME: home, USERPROFILE: home, XATS_BASE: base,
-    XATS_NAME: 'claude-default', XATS_TEAM: 'default', CLAUDE_JOB_DIR: '' }
+    XATS_NAME: 'claude-default', XATS_TEAM: 'default', CLAUDE_JOB_DIR: '',
+    CLAUDE_CODE_MESSAGING_SOCKET: '/tmp/xats-test-native/12345.sock' }
   delete env.XATS_LOCAL_DELIVERY
   const runHook = flag => new Promise((resolve, reject) => {
     const hookEnv = { ...env }
@@ -265,4 +271,90 @@ test('local lease registration rejects arbitrary kinds and unkeyed identities', 
   assert.equal(invalid.status, 400)
   const missing = await f.post('/api/register', { name: 'unkeyed', agent_type: 'claude-code', local_delivery: true })
   assert.equal(missing.status, 400)
+})
+
+// One read rule for both delivery paths: a message the host confirms it
+// delivered into the session (an acknowledged or a natively observed
+// host-queued) is delivered and read, exactly as an implicit get_inbox is.
+// Before, only get_inbox moved the read state, so mail the session had already
+// handled stayed "unread" and drove false backlogs and idle nags.
+test('a host-confirmed delivery counts as read, on the acknowledged and the native receipt paths', { skip: !deps, timeout: 30000 }, async t => {
+  const f = await fixture(t)
+  const backlog = async () => f.withDb((db) => {
+    const { n } = db.prepare(`SELECT COUNT(*) n FROM messages m WHERE m.to_agent_id=? AND m.event_id > (SELECT last_processed_event_id FROM agents WHERE agent_id=?)
+      AND NOT EXISTS (SELECT 1 FROM message_reads r WHERE r.message_id=m.id AND r.agent_id=m.to_agent_id)`).get(f.recipient.agent_id, f.recipient.agent_id)
+    return n
+  })
+  const inboxUnread = async () => (await f.app.inject({ method: 'GET',
+    url: '/api/inbox?team=default&name=claude-local&device=local-test&since_event_id=0&unread=1' })).json().messages.map(m => m.body)
+  const readAt = async (messageId) => f.withDb((db) => db.prepare('SELECT read_at FROM message_reads WHERE message_id=? AND agent_id=?').get(messageId, f.recipient.agent_id)?.read_at ?? null)
+
+  // Path 1: the mod acknowledges host-queued.
+  const acked = await f.send('acknowledged into the session', false)
+  const hint = (await f.wait(f.token)).json().hints[0]
+  assert.equal((await f.post('/api/local-delivery/ack', { attempt_id: hint.attempt_id, stage: 'transport-written' }, f.token)).status, 200)
+  assert.equal(await readAt(acked.data.message_id), null, 'written to a transport is not confirmed delivery')
+  assert.deepEqual(await inboxUnread(), ['acknowledged into the session'])
+  assert.equal((await f.post('/api/local-delivery/ack', { attempt_id: hint.attempt_id, stage: 'host-queued', delivered: 'body' }, f.token)).status, 200)
+  assert.ok(await readAt(acked.data.message_id), 'a host-confirmed body writes the read receipt')
+  assert.deepEqual(await inboxUnread(), [])
+  assert.equal(await backlog(), 0)
+
+  // Path 2: a native receipt observed for an earlier generation.
+  assert.equal((await f.post('/api/local-delivery/renew', {}, f.token)).data.receipt_observations, 1)
+  const native = await f.send('confirmed by a native receipt', false)
+  const original = (await f.wait(f.token)).json().hints[0]
+  assert.equal((await f.post('/api/local-delivery/ack', { attempt_id: original.attempt_id, stage: 'transport-written' }, f.token)).status, 200)
+  const rebound = await f.post('/api/register', { name: 'claude-local', team: 'default', agent_type: 'claude-code',
+    session_key: 'owned-session', bind_mcp: true, local_delivery: true })
+  const token = rebound.data.local_delivery.token
+  await f.wait(token)
+  assert.equal(await readAt(native.data.message_id), null)
+  assert.equal((await f.post('/api/local-delivery/ack', { attempt_id: original.attempt_id, stage: 'host-queued',
+    observed_generation: original.generation, delivered: 'body' }, token)).status, 200)
+  assert.ok(await readAt(native.data.message_id), 'a native host-queued receipt writes the same read receipt')
+  assert.deepEqual(await inboxUnread(), [])
+
+  // The delivery status a sender reads says it was read.
+  const sender = await f.withDb((db) => db.prepare("SELECT agent_id FROM agents WHERE name='sender'").get().agent_id)
+  const status = await f.withDb((db, { GetDeliveryStatusService }) => new GetDeliveryStatusService(db).get({ caller: sender, message_id: native.data.message_id }))
+  assert.ok(status.recipients?.find((r) => r.agent_id === f.recipient.agent_id)?.read_at, JSON.stringify(status))
+
+  // A notice that only points at get_inbox is confirmed too, but it is not the
+  // message: it stays unread until the body is read.
+  const noticed = await f.send('only a notice reached the session', false)
+  const noticeHint = (await f.wait(token)).json().hints[0]
+  assert.equal((await f.post('/api/local-delivery/ack', { attempt_id: noticeHint.attempt_id, stage: 'host-queued', delivered: 'notice' }, token)).status, 200)
+  assert.equal(await readAt(noticed.data.message_id), null)
+  assert.deepEqual(await inboxUnread(), ['only a notice reached the session'])
+  await f.withDb((db, { GetInboxService, AgentsRepo }) => {
+    const read = new GetInboxService(db, new AgentsRepo(db)).get({ caller: f.recipient.agent_id })
+    assert.deepEqual(read.messages.map((m) => m.body), ['only a notice reached the session'], 'get_inbox hands over the body')
+  })
+
+  // Mail never confirmed stays unread.
+  await f.send('not delivered yet', false)
+  assert.deepEqual(await inboxUnread(), ['not delivered yet'])
+  assert.equal(await backlog(), 1)
+})
+
+test('receipts an earlier build wrote for host admissions are dropped once, so get_inbox hands the body over', { skip: !deps, timeout: 30000 }, async t => {
+  const f = await fixture(t)
+  const sent = await f.send('a notice was admitted, the body never read', false)
+  const hint = (await f.wait(f.token)).json().hints[0]
+  assert.equal((await f.post('/api/local-delivery/ack', { attempt_id: hint.attempt_id, stage: 'host-queued' }, f.token)).status, 200)
+  await f.withDb((db, { applySchema, GetInboxService, AgentsRepo }) => {
+    // What the earlier build left: a receipt for every host admission. Event
+    // ids issued again after a restore made some of them point at other rows.
+    db.prepare(`INSERT OR IGNORE INTO message_reads (message_id, agent_id, read_at) VALUES (?, ?, ?)`)
+      .run(sent.data.message_id, f.recipient.agent_id, new Date().toISOString())
+    db.prepare(`DELETE FROM daemon_meta WHERE key='host_receipts_dropped'`).run()
+    applySchema(db)
+    assert.equal(db.prepare('SELECT 1 FROM message_reads WHERE message_id=?').get(sent.data.message_id), undefined)
+    const read = new GetInboxService(db, new AgentsRepo(db)).get({ caller: f.recipient.agent_id })
+    assert.deepEqual(read.messages.map((m) => m.body), ['a notice was admitted, the body never read'])
+    // A receipt from a real read survives every later start.
+    applySchema(db)
+    assert.ok(db.prepare('SELECT 1 FROM message_reads WHERE message_id=?').get(sent.data.message_id))
+  })
 })

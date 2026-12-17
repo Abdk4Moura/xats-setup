@@ -1,6 +1,7 @@
 import type { AgentListRow } from '../storage/agents-repo.js'
 import { formatAgentAddress } from '../storage/agent-ref.js'
 import type { DeliverySpec } from '../lib/delivery-spec.js'
+import type { PublicActivity } from '../storage/coordination.js'
 
 export type PublicDelivery =
   | { kind: 'none' }
@@ -19,6 +20,8 @@ export interface PublicAgentListRow {
   device: string
   team: string
   role: string
+  /** Free-text purpose label ("lifecycle lane"); null when unset. */
+  purpose: string | null
   name: string
   model: string | null
   session_key: string | null
@@ -27,6 +30,8 @@ export interface PublicAgentListRow {
   channel_session_id: string | null
   last_seen_at: string
   online: boolean
+  /** busy/idle and the last tool call, as the agent's runtime (or its peer) last reported. */
+  activity?: PublicActivity | null
 }
 
 function projectDelivery(delivery: DeliverySpec): PublicDelivery {
@@ -49,6 +54,7 @@ export function toPublicAgentRow(row: AgentListRow, ref: string): PublicAgentLis
     device: row.device,
     team: row.team,
     role: row.role,
+    purpose: row.purpose ?? null,
     name: row.name,
     model: row.model,
     session_key: row.session_key,

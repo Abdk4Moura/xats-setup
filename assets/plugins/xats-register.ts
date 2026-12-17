@@ -51,6 +51,33 @@ const REGISTER_TIMEOUT_MS = envMs("XATS_REGISTER_TIMEOUT_MS", 2_500)
 const BOOT_ATTEMPTS = envMs("XATS_BOOT_ATTEMPTS", 4)
 const BOOT_RETRY_MS = envMs("XATS_BOOT_RETRY_MS", 1_500)
 
+
+// Busy/idle and the last tool call, for the daemon's activity view. OpenCode
+// reports a session's status (busy, idle, retry) and fires before each tool.
+// A hint only: a short timeout, and no failure reaches the host.
+function activityFromEvent(type: string, props: any): "busy" | "idle" | null {
+  if (type === "session.idle") return "idle"
+  if (type === "session.status") {
+    const status = props?.status?.type ?? props?.status
+    if (status === "busy" || status === "retry") return "busy"
+    if (status === "idle") return "idle"
+  }
+  return null
+}
+// Reports go out one at a time, in order. Fired concurrently, a quick "idle"
+// could reach the daemon before the "busy" sent just before it, leaving a
+// finished session shown as busy.
+let activityChain: Promise<unknown> = Promise.resolve()
+function postActivity(base: string, agentId: string | null, body: { state?: "busy" | "idle"; tool?: string }): void {
+  if (!agentId || (!body.state && !body.tool)) return
+  activityChain = activityChain.then(() => fetch(`${base}/api/activity`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ agent_id: agentId, source: "opencode-plugin", ...body }),
+    signal: AbortSignal.timeout(1_000),
+  })).catch(() => {})
+}
+
 // Agent kind detection: env primary, runtime fallback, fail-loud default.
 function detectAgentKind(): string {
   // 1. Explicit env var (set by launcher)
@@ -72,6 +99,9 @@ const XatsRegisterPlugin: Plugin = async (input) => {
   const team = process.env.XATS_TEAM ?? "default"
   const label = process.env.XATS_LABEL
   const role = process.env.XATS_ROLE ?? "worker"
+  // What this session is for ("lifecycle lane"), shown to other agents and
+  // carried to other devices. Unset keeps the label the identity already has.
+  const purposeField = process.env.XATS_PURPOSE !== undefined ? { purpose: process.env.XATS_PURPOSE } : {}
   // The label is a box-level PREFIX only; uniqueness comes from the session
   // suffix below, so two opencode sessions on one box never share an identity.
   const baseName = `${kind}-${hostname}${label ? `-${label}` : ""}`
@@ -144,6 +174,7 @@ const XatsRegisterPlugin: Plugin = async (input) => {
           role,
           agent_type: "custom",
           agent_type_name: kind,
+          ...purposeField,
           session_key: sessionKey ?? undefined,
           name_mode: nameMode,
         }),
@@ -324,14 +355,21 @@ const XatsRegisterPlugin: Plugin = async (input) => {
   return {
     event: async ({ event }: any) => {
       const e = event as { type: string; properties: Record<string, unknown> }
+      const activity = activityFromEvent(e.type, e.properties)
+      const report = () => { if (activity) postActivity(XATS_BASE, registeredAgentId, { state: activity }) }
       if (e.type === "session.status" || e.type === "session.idle") {
         const sid = e.properties?.sessionID
         if (typeof sid === "string") {
           activeSessionID = sid
-          // First time we learn the session: move off any placeholder identity.
-          if (sid !== sessionKey) void applySession(sid)
+          // First time we learn the session: move off any placeholder identity,
+          // then report under the identity that session keeps.
+          if (sid !== sessionKey) { void applySession(sid).then(report, report); return }
         }
       }
+      report()
+    },
+    "tool.execute.before": async (info: any) => {
+      if (typeof info?.tool === "string") postActivity(XATS_BASE, registeredAgentId, { state: "busy", tool: info.tool })
     },
     tool: {
       xats_send: tool({
@@ -422,6 +460,7 @@ const XatsRegisterPlugin: Plugin = async (input) => {
                 role,
                 agent_type: "custom",
                 agent_type_name: kind,
+                ...purposeField,
                 session_key: sessionKey ?? undefined,
                 name_mode: "exact",
               }),

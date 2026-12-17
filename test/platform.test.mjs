@@ -1,3 +1,4 @@
+import './helpers/hermetic.mjs';
 import { describe, it, beforeEach, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -31,17 +32,37 @@ describe('portFile helpers', () => {
 });
 
 describe('isPortFree / pickPort (smoke)', () => {
-  it('isPortFree returns boolean quickly', async () => {
-    const free = await isPortFree(54321);
-    assert.equal(typeof free, 'boolean');
+  // These used fixed ports (54321-54324). Those sit inside Linux's ephemeral
+  // range (32768-60999): under load, any outbound connection on the machine
+  // can hold one as its source port, and the test then failed with "occupied".
+  // A port is now either held by the test itself or not touched at all.
+  const hold = () => new Promise((resolve, reject) => {
+    const server = net.createServer();
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', () => resolve(server));
   });
-  it('pickPort returns a number from candidates', async () => {
+  it('isPortFree is false for a port that is held, true once it is released by its holder', async () => {
+    const server = await hold();
+    const port = server.address().port;
+    assert.equal(await isPortFree(port), false);
+    await new Promise((r) => server.close(r));
+  });
+  it('pickPort keeps a free saved port and refuses an occupied one', async () => {
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'xats-test-'));
     const paths = { xatsRoot: tmp };
-    // use high ports likely free, no actual bind needed for persisted case
     writePort(paths, 54322);
-    const picked = await pickPort(paths, [54322, 54323, 54324]);
-    assert.ok([54322,54323,54324].includes(picked));
+    assert.equal(await pickPort(paths, [54322, 54323], { isFree: async () => true }), 54322);
+    const server = await hold();
+    const held = server.address().port;
+    writePort(paths, held);
+    await assert.rejects(() => pickPort(paths, [held]), /occupied/);
+    await new Promise((r) => server.close(r));
+    fs.rmSync(tmp, { recursive: true, force: true });
+  });
+  it('pickPort takes the first free candidate', async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'xats-test-'));
+    const free = new Set([9103]);
+    assert.equal(await pickPort({ xatsRoot: tmp }, [9101, 9102, 9103], { isFree: async (p) => free.has(p) }), 9103);
     fs.rmSync(tmp, { recursive: true, force: true });
   });
 });

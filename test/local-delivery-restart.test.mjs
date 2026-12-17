@@ -1,6 +1,7 @@
 // Criterion 3, data plane: a row that is STORED when the daemon dies must still
 // be claimable (gain a lease generation) after a real process restart, and a real
 // inbox read must then reconcile it to inbox-consumed with the cursor advanced.
+import './helpers/hermetic.mjs';
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
@@ -110,6 +111,8 @@ test('a stored row survives a daemon restart, gains a generation, and a real rea
 
     const inbox = await fetch(`${daemon.base}/api/inbox?team=default&name=restart-agent`)
     assert.equal(inbox.status, 200)
+    // A host-queued notice (no delivered body) is not a read: the implicit
+    // get_inbox hands the body over and moves the cursor past it.
     const messages = (await inbox.json()).messages
     assert.equal(messages.length, 1)
     assert.equal(messages[0].body, 'pending across restart')

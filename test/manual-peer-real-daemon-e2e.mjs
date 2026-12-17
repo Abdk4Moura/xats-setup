@@ -122,11 +122,11 @@ try {
   const shadow = await waitFor(async () => {
     await leftPeer.federation.syncOnce();
     const roster = await api(leftDaemon.port, 'GET', '/api/agents/all');
-    return roster.agents.find((agent) => agent.agent_type_name === 'xats-peer-shadow' && agent.name.endsWith('_bob'));
+    return roster.agents.find((agent) => agent.agent_type_name === 'xats-peer-shadow' && agent.name === 'bob');
   });
   await api(leftDaemon.port, 'POST', '/api/send', {
     from: { team: 'default', name: 'alice' },
-    to: { team: 'default', name: shadow.name },
+    to: { team: 'default', name: `${shadow.name}:${shadow.device}` },
     subject: 'real daemon, user-facing invite flow',
     body: 'hello over a directly reachable peer interface',
   });

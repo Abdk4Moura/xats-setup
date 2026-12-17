@@ -5,7 +5,9 @@ name: ci
 
 on:
   push:
-    branches: [main]
+    # The integration branch too: commits made on it directly get the full
+    # matrix, not only the PRs merged into it.
+    branches: [main, "work/**"]
   pull_request:
   workflow_dispatch:
 
@@ -55,15 +57,39 @@ jobs:
         run: npm run build:daemon
       - name: Exact source/build API parity
         run: node scripts/check-daemon-routes.mjs
-      - name: Run all tests once and require actual critical coverage
+      # The overlay mesh tests give each device its own loopback address.
+      # Linux and Windows route all of 127.0.0.0/8 to loopback; macOS does not.
+      - name: Loopback aliases for the overlay mesh tests (macOS)
+        if: runner.os == 'macOS'
+        # The list lives in test/helpers/loopback-aliases.mjs, next to the tests.
+        run: for a in $(node test/helpers/loopback-aliases.mjs); do sudo ifconfig lo0 alias "$a" up; done
+      - name: Run all tests once
         shell: bash
         run: |
           set +e
           npm test 2>&1 | tee "$RUNNER_TEMP/test.log"
           status=${PIPESTATUS[0]}
           set -e
-          if [ "$status" -ne 0 ]; then exit "$status"; fi
-          node scripts/assert-ci-coverage.mjs "$RUNNER_TEMP/test.log"
+          exit "$status"
+      # Network-namespace tests need root; the runner has passwordless sudo.
+      # The coverage gate accepts their unprivileged skips only if this pass
+      # ran each of them and they passed.
+      - name: Network-namespace tests as root (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set +e
+          sudo env "PATH=$PATH" XATS_TUNLION=off XATS_TAILSCALE=off XATS_OVERLAY_NAME=off \
+            node --test --test-reporter=tap test/routed-peer-namespace-e2e.test.mjs 2>&1 | tee "$RUNNER_TEMP/netns.log"
+          status=${PIPESTATUS[0]}
+          set -e
+          exit "$status"
+      - name: Require actual critical coverage
+        shell: bash
+        run: |
+          root=()
+          if [ "$RUNNER_OS" = Linux ]; then root=(--root-log "$RUNNER_TEMP/netns.log"); fi
+          node scripts/assert-ci-coverage.mjs "$RUNNER_TEMP/test.log" "${root[@]}"
       - name: Real two-agent demo on each OS
         if: matrix.node == 22
         run: node scripts/demo.mjs --private

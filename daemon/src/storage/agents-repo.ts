@@ -15,6 +15,8 @@ export interface RegisterInput {
   model?: string
   name: string
   role?: string
+  /** undefined keeps the stored purpose, null clears it (see lib/purpose.ts). */
+  purpose?: string | null
   team?: string
   tmux_pane_id?: string
   session_key?: string
@@ -32,6 +34,7 @@ export interface AgentRow {
   device: string
   team: string
   role: string
+  purpose: string | null
   name: string
   model: string | null
   // The client's session id, so a client that knows only its own session can
@@ -46,6 +49,7 @@ export interface AgentRow {
 
 export interface AgentListRow extends AgentRow {
   online: boolean
+  offline_since: string | null
 }
 
 export interface RuntimeUiPidMatch {
@@ -67,6 +71,7 @@ type DbAgentRow = {
   device: string
   team: string
   role: string
+  purpose: string | null
   name: string
   model: string | null
   // The client's session id, so a client that knows only its own session can
@@ -97,6 +102,7 @@ function toAgentRow(row: DbAgentRow): AgentRow {
     device: row.device,
     team: row.team,
     role: row.role,
+    purpose: row.purpose ?? null,
     name: row.name,
     model: row.model,
     session_key: row.session_key ?? null,
@@ -194,7 +200,13 @@ export class AgentsRepo {
       const sameProcess = input.runtime_ui_pid !== undefined &&
         existing.runtime_ui_pid !== null &&
         existing.runtime_ui_pid === input.runtime_ui_pid
-      const sameIdentity = sameSession || sameProcess
+      // A Claude row with no session (registered before session keys, or by a
+      // bare register_agent) is adopted by the session that now claims its name:
+      // Claude names are derived from the session id, so this is the same
+      // session recovering, and a `<name>-2` would split its mailbox.
+      const adoptsSessionless = input.agent_type === 'claude-code' && existing.agent_type === 'claude-code' &&
+        existing.session_key === null && sessionKey !== null
+      const sameIdentity = sameSession || sameProcess || adoptsSessionless
       const bindingLost = Number(existing.binding_lost ?? 0) === 1
       const live = isAgentLive({ last_seen_at: existing.last_seen_at }, { ttlMs }) && !bindingLost
       // A retained Claude mailbox keeps its identity across reconnects, but a
@@ -305,15 +317,17 @@ export class AgentsRepo {
     this.db.prepare(
       `INSERT INTO agents (
          agent_id, agent_type, agent_type_name, device, team, role, name, model, session_key, registered_at, last_seen_at,
-         tmux_pane_id, claude_ui_pid, runtime_ui_pid, delivery_kind, delivery_payload, remote_addr,
+         tmux_pane_id, claude_ui_pid, runtime_ui_pid, delivery_kind, delivery_payload, remote_addr, purpose,
          last_processed_event_id
        )
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
                COALESCE((SELECT MAX(event_id) FROM events), 0))
        ON CONFLICT (device, team, name) DO UPDATE SET
          agent_type = excluded.agent_type,
          agent_type_name = excluded.agent_type_name,
          role = excluded.role,
+         -- An omitted purpose keeps the stored one; an explicit null clears it.
+         purpose = CASE WHEN ? THEN purpose ELSE excluded.purpose END,
          model = excluded.model,
          session_key = COALESCE(excluded.session_key, session_key),
          last_seen_at = excluded.last_seen_at,
@@ -352,6 +366,8 @@ export class AgentsRepo {
       serialized.delivery_kind,
       serialized.delivery_payload,
       input.remote_addr ?? null,
+      input.purpose ?? null,
+      input.purpose === undefined ? 1 : 0,
       preserveExistingDelivery,
       preserveExistingDelivery,
     )
@@ -387,6 +403,12 @@ export class AgentsRepo {
        SET delivery_kind=?, delivery_payload=?
        WHERE agent_id=?`
     ).run(serialized.delivery_kind, serialized.delivery_payload, agent_id)
+  }
+
+  /** Returns false when no such agent exists. `null` clears the label. */
+  setPurpose(agent_id: string, purpose: string | null): boolean {
+    return this.db.prepare(`UPDATE agents SET purpose=? WHERE agent_id=?`)
+      .run(purpose, agent_id).changes === 1
   }
 
   setAgentType(agent_id: string, agent_type: AgentType, agent_type_name?: string | null): void {
@@ -441,6 +463,7 @@ export class AgentsRepo {
          device,
          team,
          role,
+         purpose,
          name,
          model,
          session_key,
@@ -466,6 +489,7 @@ export class AgentsRepo {
       const agent = toAgentRow(row)
       return {
         ...agent,
+        offline_since: row.offline_since ?? null,
         online: row.offline_since === null && isAgentLive(agent, { ttlMs }),
       }
     })
@@ -476,9 +500,41 @@ export class AgentsRepo {
     // marked offline stays `online: false` forever while it is demonstrably
     // replying, because the reaper only ever sets the column and touch only
     // moved last_seen_at.
+    // An adopted name lives exactly as long as the session that adopted it:
+    // touching the keeper touches its adopted names (keeper_agent_id).
     this.db.prepare(
-      `UPDATE agents SET last_seen_at=?, offline_since=NULL WHERE agent_id=?`
-    ).run(new Date().toISOString(), agent_id)
+      `UPDATE agents SET last_seen_at=?, offline_since=NULL WHERE agent_id=? OR keeper_agent_id=?`
+    ).run(new Date().toISOString(), agent_id, agent_id)
+  }
+
+  /**
+   * Record which session identity keeps an adopted name alive. The keeper is
+   * the Claude session identity (one with a session key) on this device that
+   * adopted the name: the agent this MCP session was bound to when it
+   * registered the new name, or else the session identity of the same Claude
+   * process (ui_pid). A name that is itself a session identity has no keeper.
+   * Returns the keeper's agent_id, or null.
+   */
+  adoptKeeper(agentId: string, opts: { callerAgentId?: string; uiPid?: number }): string | null {
+    const adopted = this.db.prepare(
+      `SELECT device, session_key FROM agents WHERE agent_id=?`
+    ).get(agentId) as { device: string; session_key: string | null } | undefined
+    if (!adopted || adopted.session_key !== null) return null
+    const sessionIdentity = `agent_type='claude-code' AND session_key IS NOT NULL AND offline_since IS NULL
+      AND device=? AND agent_id != ? AND keeper_agent_id IS NULL`
+    let keeper: { agent_id: string } | undefined
+    if (opts.callerAgentId) {
+      keeper = this.db.prepare(`SELECT agent_id FROM agents WHERE agent_id=? AND ${sessionIdentity}`)
+        .get(opts.callerAgentId, adopted.device, agentId) as { agent_id: string } | undefined
+    }
+    if (!keeper && opts.uiPid !== undefined) {
+      keeper = this.db.prepare(
+        `SELECT agent_id FROM agents WHERE runtime_ui_pid=? AND ${sessionIdentity} ORDER BY last_seen_at DESC LIMIT 1`
+      ).get(opts.uiPid, adopted.device, agentId) as { agent_id: string } | undefined
+    }
+    if (!keeper) return null
+    this.db.prepare(`UPDATE agents SET keeper_agent_id=? WHERE agent_id=?`).run(keeper.agent_id, agentId)
+    return keeper.agent_id
   }
 
   /**
@@ -515,7 +571,12 @@ export class AgentsRepo {
        WHERE agent_id = ? AND session_key = ?
          AND session_key IS NOT NULL`
     ).run(new Date().toISOString(), agentId, sessionKey)
-    return result.changes === 1
+    if (result.changes !== 1) return false
+    // The session ended, so the names it adopted are no longer reachable.
+    this.db.prepare(
+      `UPDATE agents SET offline_since = COALESCE(offline_since, ?) WHERE keeper_agent_id = ?`
+    ).run(new Date().toISOString(), agentId)
+    return true
   }
 
   deleteById(agent_id: string): boolean {
@@ -535,6 +596,7 @@ export class AgentsRepo {
          device,
          team,
          role,
+         purpose,
          name,
          model,
          session_key,

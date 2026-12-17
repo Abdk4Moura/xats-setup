@@ -24,7 +24,10 @@ import { RegisterCodexSelfService } from './register-codex-self.js'
 import { RegisterOpencodeSelfService } from './register-opencode-self.js'
 import { resolveReconnect } from './reconnect.js'
 import { UnregisterSelfService } from './unregister-self.js'
-import { listAgentsForTeam } from './list-agents.js'
+import { listAgentsView } from './list-agents.js'
+import { SendFanoutService, FANOUT_MAX_RECIPIENTS } from './send-fanout.js'
+import { normalizePurpose } from '../lib/purpose.js'
+import { registerCoordinationTools, fieldsInput, FIELDS_DESC } from './coordination-tools.js'
 import { detectTmuxPane } from '../daemon/tmux-pane-detect.js'
 import { bindRuntimeIdentity } from '../daemon/runtime-identity.js'
 import type { DetectAgentKind } from '../daemon/tmux-pane-detect.js'
@@ -38,6 +41,7 @@ import { autoBindCodexPane } from './auto-bind-codex-pane.js'
 import type { SessionOriginInfo } from '../daemon/network-origin.js'
 import type { DaemonContext } from '../daemon/server.js'
 import type { ClaudeBindCapabilities } from './claude-bind.js'
+import { readOwnerChannel, setOwnerChannel, clearOwnerChannel } from '../daemon/owner.js'
 
 export interface AgentIdHolder { current: string | undefined }
 
@@ -110,9 +114,9 @@ const bindRuntimeIdentityArgsSchema = bindRuntimeIdentitySchema.superRefine((val
 const SEND_MESSAGE_DESC = [
   'Private 1→1 message to another agent by name.  By default auto-poke=true with quiet-guard (auto_poke:false opts out), and need_reply=true.',
   'Set need_reply:false for FYI/no-response-needed messages; recipients see need_reply in get_inbox.',
-  'to_agent_name is the target\'s `name` within its team; bare names resolve on the caller\'s device, `name:device` targets a specific device, and `Name [ref]` (the `address` returned by list_agents) targets exactly one identity even when names collide or have been renamed.  On `ambiguous_address` or `ref_not_found`, the error lists candidates with their refs: pick one explicitly instead of guessing. For UUID-based sends use send_message_by_id.',
+  'to_agent_name is the target\'s `name` within its team; a bare name resolves to its unique holder on any device (else its unique live holder; two live holders are refused with candidates), `name:device` targets a specific device, and `Name [ref]` (the `address` returned by list_agents) targets exactly one identity even when names collide or have been renamed.  On `ambiguous_address` or `ref_not_found`, the error lists candidates with their refs: pick one explicitly instead of guessing. For UUID-based sends use send_message_by_id.',
   'If the user refers to a recipient in the shorthand `name(team)` (e.g. `skills-creator(default)`), split it into `to_agent_name`=`skills-creator` and `to_team`=`default`. The daemon does NOT parse `name(team)`, so the literal string fails to resolve (unknown_recipient). This is distinct from the `name:device` suffix, which the daemon DOES parse.',
-  'REPLY RULE: when replying to a message returned by get_inbox, treat its `from_device` as authoritative — if it differs from your own device, you MUST send to `from_name + ":" + from_device` (bare `from_name` would resolve on YOUR device and miss the actual sender). Same-device replies can use the bare name. The safe fallback for unknown device is send_message_by_id({to_agent_id: from_agent_id, ...}).',
+  'REPLY RULE: when replying to a message returned by get_inbox, treat its `from_device` as authoritative — if it differs from your own device, send to `from_name + ":" + from_device`; it is exact even when the bare name is held on several devices. The safe fallback for unknown device is send_message_by_id({to_agent_id: from_agent_id, ...}).',
   'For multi-recipient use broadcast (same-team) or broadcast_to_role (same-team, by role).',
   '除非用户明确指定 to_team, 不要跨 team 沟通 (explicitly set to_team only when user asks).',
   'Reports poked, poke_skip_reasons (no_pane, guard_failed, tmux_unavailable, self); on guard_failed daemon retries at 30s/180s/600s (retry_scheduled, retry_delays_s); stops early on poked.',
@@ -275,6 +279,7 @@ export function registerBusinessTools(
   const autoPokeImpl = createAutoPokeImpl(db, agents, channelWakeFanout)
 
   const sendSvc = new SendMessageService(db, agents, events, { poke: autoPokeImpl })
+  const fanoutSvc = new SendFanoutService(sendSvc)
   const broadcastSvc = new BroadcastService(db, agents, { poke: autoPokeImpl })
   const broadcastToRoleSvc = new BroadcastToRoleService(db, agents, events, { poke: autoPokeImpl })
   const inboxSvc = new GetInboxService(db, agents)
@@ -395,6 +400,9 @@ export function registerBusinessTools(
     name: z.string().min(1).refine(v => v.trim().length > 0, { message: 'name must not be empty' }),
     device: z.string().nullish(),
     role: z.string().optional(),
+    purpose: z.string().nullish().describe(
+      'What this session is for, shown to other agents in list_agents and carried to other devices (e.g. "lifecycle lane", "integrator"). At most 80 characters, one line. Omit to keep the current label; "" clears it. Change it later with set_purpose.'
+    ),
     team: z.string().optional(),
     project_dir: z.string().min(1).optional(),
     agent_type: agentTypeSchema,
@@ -542,7 +550,22 @@ export function registerBusinessTools(
       // never part of the register_agent argument schema.
       session_key?: string
       delivery?: { kind: string; [key: string]: unknown }
+      purpose?: string | null
     }
+  ): Promise<unknown> {
+    // Validated before anything is written; applied after whichever transport
+    // branch below registers the row, so every harness gets the same label.
+    const purpose = normalizePurpose(args.purpose)
+    if ('error' in purpose) return purpose
+    const res = await executeRegisterTransport(args)
+    if (purpose.ok !== undefined && typeof res === 'object' && res !== null && 'agent_id' in res) {
+      agents.setPurpose((res as { agent_id: string }).agent_id, purpose.ok)
+    }
+    return res
+  }
+
+  async function executeRegisterTransport(
+    args: Parameters<typeof executeRegister>[0]
   ): Promise<unknown> {
     let nativeDeliveryBound = suppressTmuxHint(args)
     let autoBoundChannelCsid: string | undefined
@@ -563,6 +586,9 @@ export function registerBusinessTools(
     }
     const connectionId = getSessionId?.() ?? caller()
     if (!connectionId) return { error: 'unknown_agent' }
+    // The identity this MCP session spoke as before this call: when the new
+    // name is an adopted one, that session identity keeps it alive.
+    const priorCaller = caller()
     const uiPidClientError = await preflightUiPidClient(args)
     if (uiPidClientError) return uiPidClientError
 
@@ -665,6 +691,7 @@ export function registerBusinessTools(
       } else if (fanout) {
         try { fanout.rebind(res.agent_id, res.team) } catch { /* best-effort */ }
       }
+      try { agents.adoptKeeper(res.agent_id, { callerAgentId: priorCaller, uiPid: args.ui_pid }) } catch { /* best-effort */ }
       if (args.agent_type === 'claude-code' && args.channel_session_id !== undefined) {
         const channelBind = bindChannelSvc
           ? bindChannelSvc.bind({
@@ -731,7 +758,7 @@ export function registerBusinessTools(
       description: [
         'Bind this MCP session to the Claude Code identity that the xats SessionStart hook already registered for you.',
         'Call it once per session, before or after other xats tools, when they report unknown_agent.',
-        'Pass the bind code from the xats context block (a value like "K7QM-2XPD"). Codes are single use and expire after 15 minutes.',
+        'Pass the bind code from the xats context block (a value like "K7QM-2XPD"). Codes are single use and expire after 15 minutes; when one is spent or expired, the session hook puts a fresh code in your context right after the failing xats call.',
         'Never ask the user for the code and never invent one: it is provided in the injected context, and registration on the daemon already happened.',
         'If no code is available, call register_agent with this session\'s existing name and ui_pid, or reconnect({ ui_pid: $PPID }) when the name is unknown.'
       ].join(' '),
@@ -748,7 +775,7 @@ export function registerBusinessTools(
       }
       const binding = bind.bindCode(args.code, sid)
       if (!binding) {
-        return { content: [{ type: 'text' as const, text: 'xats_bind failed: code invalid, expired or already used. If you know this session\'s existing name, call register_agent with that exact name and ui_pid: $PPID; otherwise call reconnect({ ui_pid: $PPID }). Re-run the xats installer only when you have no identity yet.' }] }
+        return { content: [{ type: 'text' as const, text: 'xats_bind failed: code invalid, expired or already used. A fresh code follows this result when the xats session hook is installed; use it. Otherwise, if you know this session\'s existing name, call register_agent with that exact name and ui_pid: $PPID; otherwise call reconnect({ ui_pid: $PPID }). Re-run the xats installer only when you have no identity yet.' }] }
       }
       onRegisterSuccess?.(binding.agentId, binding.team)
       return {
@@ -968,15 +995,48 @@ export function registerBusinessTools(
       description: [
         'List agents in the caller\'s team across all devices. Scope is caller-team only: this tool CANNOT see cross-team agents and MUST NOT be used to verify whether a cross-team recipient exists.',
         'DO NOT call list_agents as a pre-flight / pre-verify / pre-check step before send_message — neither for same-team nor for cross-team sends. For cross-team targets the pre-check will always falsely report "missing" because list_agents is caller-team scoped; for same-team targets the pre-check is pure waste.',
-        'The canonical miss signal is the unknown_recipient error returned by send_message itself. The correct pattern is "try send, then handle unknown_recipient" — never "list_agents first, then send".'
+        'The canonical miss signal is the unknown_recipient error returned by send_message itself. The correct pattern is "try send, then handle unknown_recipient" — never "list_agents first, then send".',
+        'DEFAULT VIEW: live agents only, one line each: `name [ref] on device: purpose (kind, seen 12s ago)`. The lead `name [ref]` is a send_message address as it stands. `hidden_offline` counts the offline identities left out.',
+        'Filters combine: `online` (true live only, false offline only), `device` (exact label), `role` (exact structural role, or a substring of the purpose label), `name` (substring). `all: true` includes offline agents; `verbose: true` returns full rows instead of lines.'
       ].join(' '),
-      inputSchema: {}
+      inputSchema: z.object({
+        online: z.boolean().optional(),
+        device: z.string().min(1).optional(),
+        role: z.string().min(1).optional(),
+        name: z.string().min(1).optional(),
+        all: z.boolean().optional(),
+        verbose: z.boolean().optional(),
+      }).strict()
     },
-    async () => {
+    async (args: { online?: boolean; device?: string; role?: string; name?: string; all?: boolean; verbose?: boolean }) => {
       const who = requireAgent()
       if (typeof who !== 'string') return toText(who)
       const row = agents.findById(who)!
-      return run(() => listAgentsForTeam(db, row.team))
+      return run(() => listAgentsView(db, row.team, args ?? {}))
+    }
+  )
+
+  // set_purpose (W2): the label other agents see for this session.
+  server.registerTool(
+    'set_purpose',
+    {
+      title: 'Set purpose',
+      description: [
+        'Set what this session is for, as other agents see it in list_agents on every device (e.g. "lifecycle lane", "integrator", "reviewer for PR 41").',
+        'At most 80 characters, one line. An empty string clears it. Peers pick the change up on their next roster sync.',
+        'This is a label only: it does not change `role`, which broadcast_to_role routes on.'
+      ].join(' '),
+      inputSchema: z.object({ purpose: z.string() }).strict()
+    },
+    async (args: { purpose: string }) => {
+      const who = requireAgent()
+      if (typeof who !== 'string') return toText(who)
+      return run(() => {
+        const purpose = normalizePurpose(args.purpose)
+        if ('error' in purpose) return purpose
+        agents.setPurpose(who, purpose.ok ?? null)
+        return { ok: true, agent_id: who, purpose: purpose.ok ?? null }
+      })
     }
   )
 
@@ -992,7 +1052,10 @@ export function registerBusinessTools(
         subject: z.string().optional(),
         body: z.string().min(1),
         auto_poke: z.boolean().optional(),
-        need_reply: z.boolean().optional()
+        need_reply: z.boolean().optional(),
+        relay_owner: z.boolean().optional().describe('True when this body is the owner (the human) speaking through you. Shown to the recipient as an unverified owner claim, with replies routed back to you. Only owner_envelope makes it verified.'),
+        owner_envelope: z.string().max(4096).optional().describe('The owner\'s signed envelope for this exact recipient, subject and body (from `xats-setup owner sign`). Pass it verbatim; a forged or re-aimed one is refused.'),
+        fields: fieldsInput.optional().describe(FIELDS_DESC)
       }).strict()
     },
     async (args: {
@@ -1002,10 +1065,62 @@ export function registerBusinessTools(
       body: string
       auto_poke?: boolean
       need_reply?: boolean
+      relay_owner?: boolean
+      owner_envelope?: string
+      fields?: Record<string, unknown>
     }) => {
       const who = requireAgent()
       if (typeof who !== 'string') return toText(who)
       return run(() => sendSvc.send({ from: who, ...args }))
+    }
+  )
+
+  // reply: answer a message where its sender asked for answers to go
+  server.registerTool(
+    'reply',
+    {
+      title: 'Reply to a message',
+      description: [
+        'Answer one message from your inbox. The daemon sends it to that message\'s reply_to (for owner messages: the session the owner can actually read) or, when it has none, to its sender.',
+        'Prefer this over send_message when answering anything that came from the owner or through a relay.',
+      ].join(' '),
+      inputSchema: z.object({
+        message_id: z.string().min(1),
+        subject: z.string().optional(),
+        body: z.string().min(1),
+        need_reply: z.boolean().optional(),
+      }).strict(),
+    },
+    async (args: { message_id: string; subject?: string; body: string; need_reply?: boolean }) => {
+      const who = requireAgent()
+      if (typeof who !== 'string') return toText(who)
+      const { message_id, ...rest } = args
+      return run(() => sendSvc.send({ from: who, reply_to_message_id: message_id, ...rest }))
+    }
+  )
+
+  // owner_channel: who relays the owner (the human) right now
+  server.registerTool(
+    'owner_channel',
+    {
+      title: 'Owner channel',
+      description: [
+        'The owner (the human) is reachable through one relaying session at a time. `show` returns it; `relay` records that the owner is talking to you in your window now (so mail to "@owner" comes to you); `clear` forgets it.',
+        'A message that arrives carrying the owner\'s words updates it automatically. Send to the owner with send_message({ to_agent_name: "@owner" }).',
+      ].join(' '),
+      inputSchema: z.object({ action: z.enum(['show', 'relay', 'clear']) }).strict(),
+    },
+    async (args: { action: 'show' | 'relay' | 'clear' }) => {
+      const who = requireAgent()
+      if (typeof who !== 'string') return toText(who)
+      const row = agents.findById(who)!
+      return run(() => {
+        if (args.action === 'relay') {
+          return { ok: true, owner_channel: setOwnerChannel(db, { team: row.team, relay: `${row.name}:${row.device}`, verified: false, source: 'declared' }) }
+        }
+        if (args.action === 'clear') { clearOwnerChannel(db); return { ok: true, owner_channel: null } }
+        return { owner_channel: readOwnerChannel(db) }
+      })
     }
   )
 
@@ -1020,7 +1135,8 @@ export function registerBusinessTools(
         subject: z.string().optional(),
         body: z.string().min(1),
         auto_poke: z.boolean().optional(),
-        need_reply: z.boolean().optional()
+        need_reply: z.boolean().optional(),
+        fields: fieldsInput.optional().describe(FIELDS_DESC)
       }).strict()
     },
     async (args: {
@@ -1029,6 +1145,7 @@ export function registerBusinessTools(
       body: string
       auto_poke?: boolean
       need_reply?: boolean
+      fields?: Record<string, unknown>
     }) => {
       const who = requireAgent()
       if (typeof who !== 'string') return toText(who)
@@ -1075,6 +1192,44 @@ export function registerBusinessTools(
     }
   )
 
+  // send_fanout (W2): one order, a shared part plus a part per recipient.
+  server.registerTool(
+    'send_fanout',
+    {
+      title: 'Send to several agents',
+      description: [
+        'Send one order to several agents in one call: `shared` is read by everyone, and each recipient may carry its own `part`.',
+        'Each recipient receives one ordinary message: the shared body, then its own part. Recipients on other devices are reached the same way send_message reaches them.',
+        'Address each recipient like send_message (`to_agent_name`: `name`, `name:device` or `name [ref]`) or by `to_agent_id`.',
+        `Every address is resolved before anything is sent: one unknown or ambiguous recipient returns unresolved_recipients and sends nothing. Two entries naming the same agent are refused. At most ${FANOUT_MAX_RECIPIENTS} recipients.`
+      ].join(' '),
+      inputSchema: z.object({
+        shared: z.string(),
+        recipients: z.array(z.object({
+          to_agent_name: z.string().min(1).optional(),
+          to_agent_id: z.string().min(1).optional(),
+          part: z.string().optional(),
+        }).strict()).min(1).max(FANOUT_MAX_RECIPIENTS),
+        to_team: z.string().min(1).optional(),
+        subject: z.string().optional(),
+        auto_poke: z.boolean().optional(),
+        need_reply: z.boolean().optional(),
+      }).strict()
+    },
+    async (args: {
+      shared: string
+      recipients: Array<{ to_agent_name?: string; to_agent_id?: string; part?: string }>
+      to_team?: string
+      subject?: string
+      auto_poke?: boolean
+      need_reply?: boolean
+    }) => {
+      const who = requireAgent()
+      if (typeof who !== 'string') return toText(who)
+      return run(() => fanoutSvc.fanout({ from: who, ...args }))
+    }
+  )
+
   // get_inbox
   server.registerTool(
     'get_inbox',
@@ -1082,11 +1237,12 @@ export function registerBusinessTools(
       title: 'Get inbox',
       description: [
         'Return messages addressed to the caller (by agent_id or matching role) within the caller team.',
-        'Default behaviour (since_event_id omitted): the daemon reads the caller\'s server-side cursor (`agents.last_processed_event_id`), returns mail past it, and ADVANCES the cursor to the highest returned event_id in the same transaction. Subsequent default calls return only newer mail.',
-        'Pagination via `limit` advances the cursor only to the last RETURNED event_id; the next default call resumes from there.',
+        'Default behaviour (since_event_id omitted): returns the caller\'s UNREAD mail (mail not returned by an earlier default call and whose body the host did not already deliver into the session), marks what it returns read, and advances the server-side cursor over everything read. Subsequent default calls return only mail still unread.',
+        'Pagination via `limit` returns the oldest unread first; the next default call continues with the rest.',
+        'To mark old mail read without reading the bodies (e.g. a large backlog already handled), use mark_read.',
         'Explicit `since_event_id` (any number, including 0) is read-only inspection: the daemon uses the supplied value as the lower bound and does NOT advance the stored cursor — useful for re-reading history or debugging without disturbing live read position.',
-        'REPLY GUIDANCE: every returned message carries `from_agent_id`, `from_name`, and `from_device` for the sender. When replying via `send_message`, construct `to_agent_name` as `from_name + ":" + from_device` whenever `from_device !== <your own device>` — otherwise the daemon resolves the bare name on YOUR device, misses the cross-device sender, and returns `unknown_recipient`. Bare `from_name` is correct only when `from_device === <your own device>`. `send_message_by_id({to_agent_id: from_agent_id, ...})` always works regardless of device and is the safe fallback when device is unknown.',
-        'Retention: messages older than 30 days are deleted by the cleanup routine regardless of read state. Agents that go offline for more than 30 days forfeit any unread mail in that window.'
+        'REPLY GUIDANCE: every returned message carries `from_agent_id`, `from_name`, and `from_device` for the sender. When replying via `send_message`, construct `to_agent_name` as `from_name + ":" + from_device` whenever `from_device !== <your own device>` so the reply is exact even when the bare name is held on several devices. `send_message_by_id({to_agent_id: from_agent_id, ...})` always works regardless of device and is the safe fallback when device is unknown.',
+        'Retention: messages older than 30 days are deleted by the cleanup routine regardless of read state. An offline identity is pruned after its retention horizon (3 days for one-off sessions, 30 for resumable Claude sessions) unless it still holds unread mail, which keeps it until that mail ages out.'
       ].join(' '),
       inputSchema: {
         since_event_id: z.number().int().optional(),
@@ -1100,13 +1256,36 @@ export function registerBusinessTools(
     }
   )
 
+  // mark_read
+  server.registerTool(
+    'mark_read',
+    {
+      title: 'Mark read',
+      description: [
+        'Mark the caller\'s OWN mail read through `through_event_id` (inclusive) without returning any bodies.',
+        'For a backlog the session already handled another way; reading it with get_inbox would flood the context.',
+        'Only the caller\'s mailbox changes. Returns how many messages were marked and the new cursor.'
+      ].join(' '),
+      inputSchema: {
+        through_event_id: z.number().int().min(0)
+      }
+    },
+    async (args: { through_event_id: number }) => {
+      const who = requireAgent()
+      if (typeof who !== 'string') return toText(who)
+      return run(() => inboxSvc.markRead({ caller: who, through_event_id: args.through_event_id }))
+    }
+  )
+
+  registerCoordinationTools(server, { db, sendSvc, requireAgent, run, toText })
+
   // get_delivery_status
   server.registerTool(
     'get_delivery_status',
     {
       title: 'Get delivery status',
       description: [
-        'Return wake-hint delivery status for a message sent by caller.',
+        'Return delivery and read status for a message sent by caller: reads lists each recipient whose own get_inbox returned it (with read_at), including recipients on peer devices once their daemon reports back; recipients adds each one\'s activity (busy/idle, last tool call).',
         'The statuses field describes legacy auto-poke delivery only; mailbox persistence is already complete.',
         'Opt-in local_delivery observations distinguish transport-written, host-queued, held, unknown, and other stages; these are not proof of model reading or task completion.',
         'Only the original sender can read a message delivery status.'

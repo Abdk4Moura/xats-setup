@@ -7,12 +7,12 @@ import { ClaudeBindCapabilities } from '../mcp/claude-bind.js'
 import { makeAuthHook } from './auth.js'
 import { mountMcp } from '../mcp/transport.js'
 import { mountRestApi } from './rest-api.js'
-import { runCleanup } from './cleanup.js'
+import { runCleanup, describePrune } from './cleanup.js'
 import { LocalDeliveryStore } from '../storage/local-delivery.js'
 import { SseFanout } from './sse-fanout.js'
 import { ChannelWakeFanout } from './channel-wake-fanout.js'
 import { clearAllRetries } from '../mcp/poke-retry.js'
-import { resolveLocalDeviceLabel } from './local-device.js'
+import { legacyDerivedDeviceLabel, resolveLocalDeviceLabel } from './local-device.js'
 import { bindHostCoversIpv4Loopback, classifyPeerAddress, type SessionOriginInfo } from './network-origin.js'
 
 export interface ServerOpts {
@@ -61,7 +61,7 @@ export async function buildServer(opts: ServerOpts): Promise<FastifyInstance> {
   const context: DaemonContext = {
     localDevice: opts.localDevice ?? resolveLocalDeviceLabel(),
   }
-  applySchema(db, { localDevice: context.localDevice })
+  applySchema(db, { localDevice: context.localDevice, unrecordedPriorDevice: legacyDerivedDeviceLabel() })
   // Bindings do not survive this process. Mark them reclaimable so a
   // reconnecting session keeps its own agent_id instead of getting a -2.
   db.exec('UPDATE agents SET binding_lost = 1 WHERE session_key IS NOT NULL')
@@ -94,14 +94,24 @@ export async function buildServer(opts: ServerOpts): Promise<FastifyInstance> {
   app.get('/health', async () => ({
     ok: true,
     version,
+    // The label other machines use to address agents here (`name:device`).
+    device: context.localDevice,
     uptime_seconds: Math.floor((Date.now() - startedAt) / 1000),
     mcp_sessions: mcp.sessionMetrics(),
   }))
 
   const cleanupIntervalMs = opts.cleanupIntervalMs
     ?? Number(process.env.CLEANUP_INTERVAL_MS ?? 60 * 60 * 1000)
+  // Retention is reported, not silent: every identity removed, and every one
+  // kept past retention because it still holds undelivered mail. The same
+  // report is not repeated each pass.
+  let lastPruneReport: string | null = null
   const interval = setInterval(() => {
-    try { runCleanup(db) } catch { /* best-effort */ }
+    try {
+      const report = describePrune(runCleanup(db))
+      if (report && report !== lastPruneReport) console.log(report)
+      lastPruneReport = report
+    } catch { /* best-effort */ }
   }, cleanupIntervalMs)
   if (typeof interval.unref === 'function') interval.unref()
 

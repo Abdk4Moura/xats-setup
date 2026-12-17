@@ -62,6 +62,32 @@ export class ClaudeBindCapabilities {
     return { token, code }
   }
 
+  /**
+   * Recovery without passing an old code around: the session's own hook, which
+   * holds the raw token in its 0600 file, asks for a fresh code whenever an
+   * xats tool reports the session unbound. The token is the binding authority
+   * already (bind() accepts it directly), so a code derived from it grants
+   * nothing new; codes stay single use and short lived. Like issue(), it
+   * supersedes a stale MCP transport still holding the identity.
+   */
+  reissueCode(agentId: string, rawToken: string): { code: string; expiresAt: string } | undefined {
+    if (typeof rawToken !== 'string' || !/^[0-9a-f]{64}$/.test(rawToken)) return undefined
+    const row = this.db.prepare(
+      `SELECT cap.agent_id AS agentId FROM claude_bind_capabilities cap JOIN agents a ON a.agent_id=cap.agent_id
+       WHERE cap.token_hash=? AND cap.agent_id=? AND cap.session_key=a.session_key
+         AND a.agent_type='claude-code' AND a.device=? AND a.offline_since IS NULL`
+    ).get(ClaudeBindCapabilities.hash(rawToken), agentId, this.localDevice) as { agentId: string } | undefined
+    if (!row) return undefined
+    const code = ClaudeBindCapabilities.makeCode()
+    const normalized = ClaudeBindCapabilities.normalizeCode(code)
+    if (!normalized) return undefined
+    const expiresAt = new Date(Date.now() + ClaudeBindCapabilities.CODE_TTL_MS).toISOString()
+    this.db.prepare('UPDATE claude_bind_capabilities SET code_hash=?, code_expires_at=? WHERE agent_id=?')
+      .run(ClaudeBindCapabilities.hash(normalized), expiresAt, agentId)
+    this.active.delete(agentId)
+    return { code, expiresAt }
+  }
+
   // Bind by the short code the model can see and pass as a normal argument.
   // Single use: the code is cleared as soon as it binds.
   bindCode(raw: unknown, sessionId: string): { agentId: string; team: string } | undefined {

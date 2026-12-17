@@ -132,7 +132,7 @@ const cli = (args) => mainPeer(args, { stateDir });
 const shadow = (suffix) => waitFor(async () => {
   await runtime.federation.syncOnce();
   const roster = await api('GET', '/api/agents/all');
-  return roster.agents.find((agent) => agent.agent_type_name === 'xats-peer-shadow' && agent.name.endsWith(`_${suffix}`));
+  return roster.agents.find((agent) => agent.agent_type_name === 'xats-peer-shadow' && agent.name === suffix);
 }, `shadow_${suffix}`);
 
 try {
@@ -172,7 +172,7 @@ try {
     const remoteShadow = await shadow(remoteAgent[role]);
     await api('POST', '/api/send', {
       from: { team: 'default', name: localAgent[role] },
-      to: { team: 'default', name: remoteShadow.name },
+      to: { team: 'default', name: `${remoteShadow.name}:${remoteShadow.device}` },
       subject: `cross-host:${runId}`,
       body: message,
     });
@@ -184,7 +184,7 @@ try {
     assert.equal(received.body, reply);
     await api('POST', '/api/send', {
       from: { team: 'default', name: localAgent[role] },
-      to: { team: 'default', name: remoteShadow.name },
+      to: { team: 'default', name: `${remoteShadow.name}:${remoteShadow.device}` },
       subject: `cross-host-ack:${runId}`,
       body: ack,
     });
@@ -216,7 +216,7 @@ try {
     const remoteShadow = await shadow(remoteAgent[role]);
     await api('POST', '/api/send', {
       from: { team: 'default', name: localAgent[role] },
-      to: { team: 'default', name: remoteShadow.name },
+      to: { team: 'default', name: `${remoteShadow.name}:${remoteShadow.device}` },
       subject: `cross-host-reply:${runId}`,
       body: reply,
     });

@@ -152,6 +152,12 @@ export async function connectNativeBridge($, { cursorPath, agentId, base, rearm 
       return wasSelected;
     }
   } catch { error = "native receipt capability unavailable"; return wasSelected; }
+  // A host that does not expose the plugin root cannot start the bridge.
+  // The mod validator accepts only the literal $.plugin.root spelling, so read
+  // it under try instead of optional chaining.
+  let pluginRoot = "";
+  try { pluginRoot = $.plugin.root; } catch { /* host without $.plugin */ }
+  if (typeof pluginRoot !== "string" || !pluginRoot) { error = "native bridge unavailable: no plugin root"; return wasSelected; }
   if (bridge) await stopNativeBridge($);
   const state = { agentId, cursorPath, root: `${home}/.xats/native/${session}`, ownerSocket: socket, socketDir: "", ownerPid: null, pid: null,
     ready: false, everReady: wasSelected, closed: false, peers: [], rawPeers: [],
@@ -161,7 +167,7 @@ export async function connectNativeBridge($, { cursorPath, agentId, base, rearm 
   const timer = $.clock.after(4500, () => { if (!state.ready) { state.closed = true; state.resolve(false); } });
   const token = (await $.env.get("CLAUDE_CODE_MESSAGING_TOKEN")) || "";
   const request = {
-    argv: ["python3", "-I", "-B", `${$.plugin.root}/native/peer.py`,
+    argv: ["python3", "-I", "-B", `${pluginRoot}/native/peer.py`,
       "--state-dir", state.root, "--base", base, "--agent-id", agentId, "--socket", socket],
     env: { CLAUDE_CODE_MESSAGING_TOKEN: String(token), PYTHONDONTWRITEBYTECODE: "1" },
   };
@@ -193,6 +199,9 @@ export async function nativeSubmit($, hint, message, text) {
   try { if (String(await $.env.get("XATS_NATIVE_DELIVERY")) === "notice") request.delivery = "notice"; }
   catch { /* full-body native delivery is the default */ }
   if (request.delivery === "body" && typeof message.body !== "string") throw new Error("native message body unavailable");
+  // What reaches the session decides read state: a body is the message, a
+  // notice only points at get_inbox (daemon: coordination.ts read rule).
+  deliveredByAttempt.set(hint.attempt_id, request.delivery);
   const content = request.delivery === "notice" ? text :
     `${message.subject ? `Subject: ${cleanLine(message.subject)}\n\n` : ""}${message.body}`;
   // Treat protocol-looking text in the body as data, not another sender header.
@@ -300,6 +309,8 @@ export const __nativeInternals = {
 const MOD_BUILD = "2026-11-22-native-body-v1";
 const TERMINAL_OUTCOMES = ["held", "refused", "expired", "failed"];
 let nativeReceipts = [];
+// attempt id -> what the host was given: "body" (native full delivery) or "notice".
+const deliveredByAttempt = new Map();
 let nativeFlushPromise = null;
 
 let lastSessionID = "";
@@ -314,6 +325,20 @@ async function sessionIDOf($) {
   }
   return lastSessionID;
 }
+/**
+ * The session key the SessionStart hook registered this session under. A
+ * background job registers as "job-<job id>" (from CLAUDE_JOB_DIR), so the
+ * mod finds it, polls it and wakes it with a plugin prompt like any session:
+ * no Monitor on a wake file.
+ */
+async function sessionKeyOf($) {
+  let jobDir = "";
+  try { jobDir = String((await $.env.get("CLAUDE_JOB_DIR")) || ""); } catch { jobDir = ""; }
+  const jobId = jobDir.replace(/[\\/]+$/, "").split(/[\\/]/).pop() || "";
+  if (jobId) return `job-${jobId}`;
+  return sessionIDOf($);
+}
+
 const DEFAULT_PORT = 9100;
 const POLL_MS = 3000;
 const HEARTBEAT_MS = 30000;
@@ -346,6 +371,7 @@ let resolving = 0;
 let lastError = "";
 let polls = 0;
 let localOwned = false;
+let nativeConnectError = "";
 let localUnsupported = false;
 let localLease = null;
 let localBusy = false;
@@ -487,7 +513,12 @@ function summaryLine(message) {
   const subject = message.subject ? `: ${message.subject}` : "";
   const eventId = Number(message.event_id);
   const event = Number.isSafeInteger(eventId) && eventId >= 0 ? ` #${eventId}` : "";
-  return `-${event} from ${message.from_name || "unknown"}${subject}${message.need_reply ? " (needs reply)" : ""}`;
+  // Owner authority is the daemon's verdict, never the sender's words.
+  const owner = message.relayed_for === "owner"
+    ? (message.owner_status === "verified" ? " [OWNER, verified signature]" : " [owner claim, UNVERIFIED]")
+    : "";
+  const reply = message.reply_to ? ` (answer with reply, goes to ${cleanLine(message.reply_to)})` : "";
+  return `-${event} from ${message.from_name || "unknown"}${owner}${subject}${message.need_reply ? " (needs reply)" : ""}${reply}`;
 }
 
 function payloadText(messages) {
@@ -504,7 +535,7 @@ function payloadText(messages) {
 /** Find the agent the SessionStart hook registered for this session. */
 async function resolveIdentity($, base) {
   if (agentId) return true;
-  const sessionID = await sessionIDOf($);
+  const sessionID = await sessionKeyOf($);
   if (!sessionID || sessionID.startsWith("<error")) return false;
   const url = `${base}/api/agents?team=${encodeURIComponent(team)}`;
   const data = await readJson($, url);
@@ -522,7 +553,7 @@ async function resolveIdentity($, base) {
 }
 
 async function acceptedCursorPath($) {
-  const sessionID = await sessionIDOf($);
+  const sessionID = await sessionKeyOf($);
   // A session id is a UUID on supported hosts. Never allow a host-supplied
   // path separator (or a long arbitrary string) into the filename.
   if (!/^[A-Za-z0-9_-]{1,128}$/.test(sessionID)) return "";
@@ -867,7 +898,15 @@ async function connectLocal($) {
     // renewed this generation. Never extend it locally without server proof.
     if (expiry <= Date.now()) await validateLocalLease($, lease);
     localLease = lease;
-    await connectNativeBridge($, { cursorPath: file, agentId, base: await baseUrl($) });
+    // The native peer bridge is an optional second transport. Its failure must
+    // never cost connected local delivery: before, a throw here (for example a
+    // host without plugin.root while CLAUDE_CODE_MESSAGING_SOCKET was set) fell
+    // into the catch below and was misread as "lease unavailable".
+    try {
+      await connectNativeBridge($, { cursorPath: file, agentId, base: await baseUrl($) });
+    } catch (error) {
+      nativeConnectError = String(error && error.message ? error.message : error);
+    }
     startLocalOwner($);
     localError = "";
     return true;
@@ -1005,6 +1044,7 @@ async function processLocalHint($, hint) {
   let stage;
   try {
     const nativeStage = await nativeSubmit($, hint, batch[0], payloadText(batch));
+    if (nativeStage === null) deliveredByAttempt.set(hint.attempt_id, "notice");
     stage = nativeStage === null
       ? classifySubmitResult(await $.prompt.submit({ text: payloadText(batch) })) : nativeStage;
   } catch (error) {
@@ -1122,7 +1162,8 @@ async function performNativeReceiptFlush($) {
     }
     try {
       await localRequest($, "ack", { attempt_id: fact.attempt_id, stage: fact.stage,
-        ...(observation ? { observed_generation: fact.generation } : {}) }, lease);
+        ...(observation ? { observed_generation: fact.generation } : {}),
+        ...(deliveredByAttempt.has(fact.attempt_id) ? { delivered: deliveredByAttempt.get(fact.attempt_id) } : {}) }, lease);
     } catch (error) {
       if (!observation && [404, 409, 410].includes(error?.status)) { nativeReceipts.shift(); continue; }
       throw error;
@@ -1211,7 +1252,8 @@ async function localTick($) {
       return;
     }
     try {
-      await localRequest($, "ack", { attempt_id: localAck.attempt_id, stage: localAck.stage });
+      await localRequest($, "ack", { attempt_id: localAck.attempt_id, stage: localAck.stage,
+        ...(deliveredByAttempt.has(localAck.attempt_id) ? { delivered: deliveredByAttempt.get(localAck.attempt_id) } : {}) });
     } catch (error) {
       // The daemon does not know this attempt any more (a restart released it).
       // Keeping the ACK would retry it forever and starve the next wait.
@@ -1257,6 +1299,175 @@ async function localTick($) {
   }
 }
 
+// Activity the daemon shows on list_agents, send results and delivery status:
+// busy from a turn's start until it completes, idle after, and the last tool
+// call. Main loop only; a subagent's tools are the session's work too, so they
+// count as tool calls but never flip the session idle.
+const ACTIVITY_TOOL_MIN_MS = 2000;
+let activityState = null;
+let activityToolPostedAt = 0;
+let activityPosts = 0;
+let activityChain = Promise.resolve();
+
+async function postActivity($, body) {
+  if (!agentId) return false;
+  try {
+    const base = await baseUrl($);
+    const res = await $.http.fetch(`${base}/api/activity`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ agent_id: agentId, source: "claude-mod", ...body }),
+    });
+    activityPosts += 1;
+    return Boolean(res && (res.ok || (res.status >= 200 && res.status < 300)));
+  } catch {
+    return false;
+  }
+}
+
+/** One decision for when a report goes out: on a state change, or a tool call
+ * at most every ACTIVITY_TOOL_MIN_MS. Returns the body it would post, or null. */
+function activityReport(state, tool, now) {
+  const body = {};
+  if (state && state !== activityState) body.state = state;
+  if (tool && (body.state || now - activityToolPostedAt >= ACTIVITY_TOOL_MIN_MS)) body.tool = tool;
+  if (!body.state && !body.tool) return null;
+  if (body.state) activityState = body.state;
+  if (body.tool) activityToolPostedAt = now;
+  return body;
+}
+
+function noteActivity($, state, tool) {
+  if (!agentId) return null;
+  const body = activityReport(state, tool, Date.now());
+  // In order, one at a time: an "idle" fired right after a "busy" must not
+  // reach the daemon first and leave a finished turn shown as busy.
+  if (body) activityChain = activityChain.then(() => postActivity($, body));
+  return body;
+}
+
+async function onToolActivity($, e, next) {
+  noteActivity($, e.agentId ? null : "busy", typeof e.tool === "string" ? e.tool : null);
+  return next(e);
+}
+
+async function onTurnStartActivity($, e, next) {
+  if (!e.agentId) {
+    turnRunning = true;
+    noteActivity($, "busy", null);
+  }
+  return next(e);
+}
+
+async function onTurnCompleteActivity($, e, next) {
+  const result = await next(e);
+  if (!e.agentId) {
+    turnRunning = false;
+    idleSince = Date.now();
+    noteActivity($, "idle", null);
+    // Look again once the grace has passed: whatever the session left unread
+    // while it was busy is handed to it then.
+    $.clock.after(IDLE_WAKE_GRACE_MS + 100, () => { void idleWake($); });
+  }
+  return result;
+}
+
+// ---- idle wake -------------------------------------------------------------
+//
+// The per-message paths (the plugin notice, local delivery, the native bridge)
+// each settle one message once and never blindly resubmit: an uncertain outcome
+// blocks its generation, a notice queued into a turn that a Stop hook then
+// paused is never seen, and either way the session goes idle with mail it never
+// read (build-1, 2026-12-16: 117 and 53 unread, sessions idle for hours). So
+// the one rule that decides waking is about the mailbox, not about messages: a
+// session that is idle while its mailbox cursor is behind gets one body-free
+// notice pointing at get_inbox. Reading the inbox is idempotent, so the notice
+// can never duplicate work. It is never repeated for the same mail: only a
+// message that was not in the last notice wakes the session again.
+const IDLE_WAKE_GRACE_MS = 30_000;
+const IDLE_UNREAD_GRACE_MS = 60_000;
+const IDLE_WAKE_CHECK_MS = 30_000;
+let turnRunning = false;
+let idleSince = Date.now();
+let idleWaking = false;
+let idleWakeTop = 0;
+let idleWakeAt = 0;
+let idleWakeSeen = new Set();
+let idleWakes = 0;
+let idleWakeLast = "";
+
+function idleWakeText(unread, more) {
+  const shown = unread.slice(0, 10);
+  const rest = unread.length - shown.length + (more ? 1 : 0);
+  return [
+    "<xats-inbox>",
+    `This session is idle with ${unread.length}${more ? "+" : ""} unread cross-agent message(s) that were not read while it was busy:`,
+    ...shown.map(summaryLine),
+    ...(rest > 0 ? [`- and ${rest}${more ? "+" : ""} more`] : []),
+    "",
+    "Call mcp__cross-agent-teams__get_inbox to read the full bodies and act on them.",
+    "</xats-inbox>",
+  ].join("\n");
+}
+
+/** Decide and, when due, submit the idle wake. Returns what it did, for tests and /xats-status. */
+async function idleWake($, now = Date.now()) {
+  if (!agentId || !agentName || turnRunning || idleWaking || submitting) return "skip";
+  if (now - idleSince < IDLE_WAKE_GRACE_MS) return "grace";
+  idleWaking = true;
+  try {
+    const base = await baseUrl($);
+    const cursor = await readMailboxCursor($, base);
+    if (cursor === null) return "no-cursor";
+    // unread=1: mail the host already delivered into this session is read.
+    const unreadSince = async (since) => {
+      const page = await readJson($,
+        `${base}/api/inbox?team=${encodeURIComponent(team)}&name=${encodeURIComponent(agentName)}&since_event_id=${since}&unread=1`);
+      return { more: page.has_more === true,
+        list: (Array.isArray(page.messages) ? page.messages : []).filter((m) => m && m.from_agent_id !== agentId) };
+    };
+    let { list: unread, more } = await unreadSince(cursor);
+    if (!unread.length) return "none";
+    // The inbox returns the oldest unread first, one page at a time. With a
+    // backlog larger than a page, that page is the same old mail on every
+    // check, so newer mail must be looked for past the last notice; otherwise
+    // it never wakes the session (build-1, 2026-12-17).
+    if (more && idleWakeTop > cursor && unread.every((m) => idleWakeSeen.has(Number(m.event_id)))) {
+      ({ list: unread } = await unreadSince(idleWakeTop));
+      if (!unread.length) return "woken";
+      more = true;
+    }
+    // Fresh mail belongs to the per-message path; only mail that waited is ours.
+    const oldest = Date.parse(unread[0].sent_at);
+    if (Number.isFinite(oldest) && now - oldest < IDLE_UNREAD_GRACE_MS) return "fresh";
+    const top = Math.max(...unread.map((m) => Number(m.event_id) || 0));
+    // Only mail that was not in an earlier notice wakes the session again.
+    if (unread.every((m) => idleWakeSeen.has(Number(m.event_id)))) return "woken";
+    const stage = classifySubmitResult(await $.prompt.submit({ text: idleWakeText(unread, more) }));
+    idleWakeLast = `${new Date(now).toISOString()} ${unread.length} unread, ${stage}`;
+    if (stage === "busy") return "busy";
+    // "and N+ more" stands for the whole backlog behind this page: find its
+    // newest event, so only mail after it wakes the session again.
+    let through = top;
+    for (let page = 0; more && page < 200; page += 1) {
+      const rest = await unreadSince(through);
+      if (!rest.list.length) break;
+      through = Math.max(through, ...rest.list.map((m) => Number(m.event_id) || 0));
+      if (!rest.more) break;
+    }
+    idleWakeTop = through;
+    idleWakeAt = now;
+    for (const m of unread) idleWakeSeen.add(Number(m.event_id));
+    idleWakes += 1;
+    return stage;
+  } catch (error) {
+    idleWakeLast = `error: ${String(error && error.message ? error.message : error)}`;
+    return "error";
+  } finally {
+    idleWaking = false;
+  }
+}
+
 /** Band text: identity while idle, unread counts when there is mail. */
 function bandText() {
   if (!agentName) return null;
@@ -1277,6 +1488,7 @@ export function register(on, options) {
     $.clock.every(POLL_MS, () => {
       void poll($);
     });
+    $.clock.every(IDLE_WAKE_CHECK_MS, () => { void idleWake($); });
     $.clock.every(HEARTBEAT_MS, () => {
       if (!agentId) return;
       void baseUrl($).then((base) => readJson($, `${base}/api/heartbeat`, {
@@ -1320,6 +1532,12 @@ export function register(on, options) {
     return next(e);
   });
   on("tool.call", { tool: "ListAgents" }, listNativePeers).catch(($, e, next) => next(e));
+  // Activity is a hint for other agents; a host without one of these events
+  // must still load the mod for mail.
+  // The validator reads event names at the call site, so each is a literal.
+  try { on("tool.call", onToolActivity).catch(($, e, next) => next(e)); } catch { /* older host */ }
+  try { on("turn.start", onTurnStartActivity).catch(($, e, next) => next(e)); } catch { /* older host */ }
+  try { on("turn.complete", onTurnCompleteActivity).catch(($, e, next) => next(e)); } catch { /* older host */ }
   on("command.run", { command: ["list-agents", "peers"] }, listNativePeerCommand).catch(($, e, next) => next(e));
   on("session.receive", observeNativeReceive).catch(($, e, next) => next(e));
   on("session.send", routeNativeSend).catch(($, e, next) => {
@@ -1475,6 +1693,7 @@ export function register(on, options) {
       `  submit:   ${submitOk}/${submitAttempts} ok, ${submitFailures} consecutive failures`,
       `  retry:    ${nextSubmitAt ? `${Math.max(0, nextSubmitAt - Date.now())}ms` : "none"}`,
       `  submit error: ${lastSubmitError || "none"}`,
+      `  idle wake: ${turnRunning ? "turn running" : `idle ${Math.round((Date.now() - idleSince) / 1000)}s`} · ${idleWakes} wake(s)${idleWakeLast ? ` · last ${idleWakeLast}` : ""}`,
       `  other error:  ${lastError || "none"}`,
     ].join("\n"),
   })).catch(async ($, e, next) => ({
@@ -1488,6 +1707,17 @@ export function register(on, options) {
  */
 export const __internals = {
   poll,
+  activityReport,
+  onToolActivity,
+  onTurnStartActivity,
+  onTurnCompleteActivity,
+  idleWake,
+  setAgent(id, name) {
+    agentId = id;
+    if (name !== undefined) agentName = name;
+  },
+  idleState: () => ({ turnRunning, idleSince, idleWakeTop, idleWakeAt, idleWakes, idleWakeLast }),
+  activityPosts: () => activityPosts,
   classifySubmitResult,
   processLocalHint,
   flushNativeReceipts,
@@ -1498,6 +1728,7 @@ export const __internals = {
   copyCommand,
   state: () => ({
     localOwned,
+    nativeConnectError,
     localConnected,
     localError,
     localAttempt,
@@ -1524,7 +1755,20 @@ export const __internals = {
   },
   reset() {
     __nativeInternals.reset();
+    activityState = null;
+    activityToolPostedAt = 0;
+    activityPosts = 0;
+    activityChain = Promise.resolve();
+    turnRunning = false;
+    idleSince = Date.now();
+    idleWaking = false;
+    idleWakeTop = 0;
+    idleWakeAt = 0;
+    idleWakeSeen = new Set();
+    idleWakes = 0;
+    idleWakeLast = "";
     nativeReceipts = [];
+    deliveredByAttempt.clear();
     nativeFlushPromise = null;
     localWaiting = false;
     localEpoch += 1;
