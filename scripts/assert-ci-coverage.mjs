@@ -32,6 +32,13 @@ export const criticalTests = [
   'a session idle after a blocked turn is woken for the mail it never read; the sender sees the backlog',
 ];
 
+// scripts/deploy-host.sh is a bash tool for Linux and macOS hosts.
+const DEPLOY_SCRIPT_TESTS = new Set([
+  'a stale watchdog does not revert a newer confirmed deploy',
+  'a watchdog stands down when a later deploy exists, even if it was never reverted by hand',
+  'an unconfirmed deploy is still reverted by its own watchdog, and a revert by hand refuses an older backup',
+]);
+
 const escape = (name) => name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
 // On Linux a namespace test skipped in the main (unprivileged) run counts only
@@ -59,7 +66,8 @@ export function assertCoverage(log, { files, platform = process.platform, rootLo
     if (!match) continue;
     const name = match[1];
     const namespace = NAMESPACE_TESTS.has(name) && (platform === 'linux' ? ranAsRoot(rootLog, name) : true);
-    const platformOnly = platform !== 'linux' && name === 'custom supervisor rejection happens before daemon or earlier agent files change';
+    const platformOnly = (platform !== 'linux' && name === 'custom supervisor rejection happens before daemon or earlier agent files change') ||
+      (platform === 'win32' && DEPLOY_SCRIPT_TESTS.has(name));
     assert.ok(namespace || platformOnly, `Unexpected skipped test: ${name}`);
     skips.push(name);
   }
