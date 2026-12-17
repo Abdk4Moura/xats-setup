@@ -152,6 +152,8 @@ export async function connectNativeBridge($, { cursorPath, agentId, base, rearm 
       return wasSelected;
     }
   } catch { error = "native receipt capability unavailable"; return wasSelected; }
+  // A host that does not expose the plugin root cannot start the bridge.
+  if (typeof $.plugin?.root !== "string" || !$.plugin.root) { error = "native bridge unavailable: no plugin root"; return wasSelected; }
   if (bridge) await stopNativeBridge($);
   const state = { agentId, cursorPath, root: `${home}/.xats/native/${session}`, ownerSocket: socket, socketDir: "", ownerPid: null, pid: null,
     ready: false, everReady: wasSelected, closed: false, peers: [], rawPeers: [],
@@ -346,6 +348,7 @@ let resolving = 0;
 let lastError = "";
 let polls = 0;
 let localOwned = false;
+let nativeConnectError = "";
 let localUnsupported = false;
 let localLease = null;
 let localBusy = false;
@@ -867,7 +870,15 @@ async function connectLocal($) {
     // renewed this generation. Never extend it locally without server proof.
     if (expiry <= Date.now()) await validateLocalLease($, lease);
     localLease = lease;
-    await connectNativeBridge($, { cursorPath: file, agentId, base: await baseUrl($) });
+    // The native peer bridge is an optional second transport. Its failure must
+    // never cost connected local delivery: before, a throw here (for example a
+    // host without plugin.root while CLAUDE_CODE_MESSAGING_SOCKET was set) fell
+    // into the catch below and was misread as "lease unavailable".
+    try {
+      await connectNativeBridge($, { cursorPath: file, agentId, base: await baseUrl($) });
+    } catch (error) {
+      nativeConnectError = String(error && error.message ? error.message : error);
+    }
     startLocalOwner($);
     localError = "";
     return true;
@@ -1498,6 +1509,7 @@ export const __internals = {
   copyCommand,
   state: () => ({
     localOwned,
+    nativeConnectError,
     localConnected,
     localError,
     localAttempt,

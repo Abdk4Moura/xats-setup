@@ -56,8 +56,12 @@ test('default hook and mod deliver through the real daemon without a feature fla
   mod.reset()
   t.after(() => { mod.reset(); fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }) })
   const base = await f.app.listen({ port: 0, host: '127.0.0.1' })
+  // A messaging socket is set on purpose (as inside a real Claude Code session,
+  // where this test first failed): the optional native bridge cannot start in
+  // this host stub, and that must not cost connected local delivery.
   const env = { ...process.env, HOME: home, USERPROFILE: home, XATS_BASE: base,
-    XATS_NAME: 'claude-default', XATS_TEAM: 'default', CLAUDE_JOB_DIR: '' }
+    XATS_NAME: 'claude-default', XATS_TEAM: 'default', CLAUDE_JOB_DIR: '',
+    CLAUDE_CODE_MESSAGING_SOCKET: '/tmp/xats-test-native/12345.sock' }
   delete env.XATS_LOCAL_DELIVERY
   const runHook = flag => new Promise((resolve, reject) => {
     const hookEnv = { ...env }

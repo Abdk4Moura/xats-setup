@@ -624,3 +624,46 @@ test('when the overlay breaks, delivery moves to the fallback path by itself and
   const hello = await requestPeer({ peer: pin, identity: gamma.runtime.identity, method: 'POST', path: `${PEER_API_PREFIX}/overlay/hello`, body: { info: signedPeerInfo(gamma.runtime.identity, gamma.runtime.tlsIdentity), endpoint: 'https://127.0.1.4:1' } });
   assert.notEqual(hello.status, 200, 'no binding is made on the fallback listener');
 });
+
+test('an overlay outage keeps last-answer bindings for at most 24 hours; a fresh answer removes a departed peer at once', async () => {
+  const { STALE_BINDING_MAX_MS } = await import('../lib/overlay-trust.mjs');
+  assert.equal(STALE_BINDING_MAX_MS, 24 * 3600_000);
+  const H = 3600_000;
+  let now = 1_000_000;
+  class Clocked extends OverlayMembership {
+    constructor() { super({ name: 'fake', now: () => now }); this.answer = { members: [], self: { address: '127.0.0.2' } }; }
+    async fetch() { return this.answer; }
+  }
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'xats-stale-'));
+  const file = path.join(dir, 'overlay-bindings.json');
+  const identity = createDeviceIdentity();
+  const tls = await loadOrCreatePeerTlsIdentity(path.join(dir, 'tls.json'), { deviceId: identity.deviceId });
+  const record = { deviceId: identity.deviceId, publicKey: identity.publicKey, tlsCertificate: tls.certificate, tlsFingerprint: tls.fingerprint, endpoint: 'https://127.0.0.3:9110' };
+  const membership = new Clocked();
+  membership.answer.members = [member('b'.repeat(64), 'beta', '127.0.0.3')];
+  await membership.refresh();
+  const store = new OverlayTrustStore({ membership, file });
+  store.bind(record, 'b'.repeat(64));
+  const answeredAt = now;
+
+  // The overlay goes quiet.
+  now = answeredAt + 23 * H;
+  assert.equal(membership.fresh(), false);
+  assert.ok(store.get(identity.deviceId), 'still bound at 23 h');
+  assert.equal(store.staleSince(), answeredAt);
+  // The bound survives a restart while the overlay is still down.
+  const restarted = new OverlayTrustStore({ membership: Object.assign(new Clocked(), { snapshot: null }), file });
+  assert.ok(restarted.get(identity.deviceId), 'still bound at 23 h after a restart');
+  now = answeredAt + 25 * H;
+  assert.equal(store.get(identity.deviceId), null, 'refused at 25 h');
+  assert.equal(restarted.get(identity.deviceId), null, 'refused at 25 h after a restart');
+  assert.deepEqual(store.list(), []);
+
+  // A fresh answer that still lists it restores it; one without it removes it at once.
+  await membership.refresh();
+  assert.ok(store.get(identity.deviceId));
+  membership.answer.members = [];
+  await membership.refresh();
+  assert.deepEqual(store.reconcile(), [identity.deviceId]);
+  assert.equal(store.get(identity.deviceId), null);
+});

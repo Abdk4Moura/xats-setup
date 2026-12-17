@@ -78,8 +78,17 @@ overlay address. The listener binds the overlay address only.
 Revocation: membership is re-read every 15 seconds. A device the overlay no
 longer lists loses its binding at the next read and its agents are removed.
 While the overlay is not answering (its last answer is older than 90 seconds),
-members already bound under its last answer stay bound and nobody new is bound;
-the first fresh answer removes any member that left meanwhile.
+members already bound under its last fresh answer stay bound for at most 24
+hours after that answer (`STALE_BINDING_MAX_MS` in `lib/overlay-trust.mjs`),
+and nobody new is bound; `peer status` says "overlay stale since <time>". After
+24 hours they drop. The first fresh answer removes any member that left
+meanwhile.
+
+Threat note: a device removed from the overlay while the overlay is down (or
+unreachable from this machine) keeps its xats trust here for at most 24 hours
+after the last fresh answer, or until the overlay answers again, whichever is
+first. Removing a device in an emergency should also revoke it locally
+(`xats peer revoke <deviceId>`) on machines that cannot reach the overlay.
 
 ## Fallback path
 
