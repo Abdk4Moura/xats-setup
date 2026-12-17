@@ -27,6 +27,7 @@ import { UnregisterSelfService } from './unregister-self.js'
 import { listAgentsView } from './list-agents.js'
 import { SendFanoutService, FANOUT_MAX_RECIPIENTS } from './send-fanout.js'
 import { normalizePurpose } from '../lib/purpose.js'
+import { registerCoordinationTools, fieldsInput, FIELDS_DESC } from './coordination-tools.js'
 import { detectTmuxPane } from '../daemon/tmux-pane-detect.js'
 import { bindRuntimeIdentity } from '../daemon/runtime-identity.js'
 import type { DetectAgentKind } from '../daemon/tmux-pane-detect.js'
@@ -1054,6 +1055,7 @@ export function registerBusinessTools(
         need_reply: z.boolean().optional(),
         relay_owner: z.boolean().optional().describe('True when this body is the owner (the human) speaking through you. Shown to the recipient as an unverified owner claim, with replies routed back to you. Only owner_envelope makes it verified.'),
         owner_envelope: z.string().max(4096).optional().describe('The owner\'s signed envelope for this exact recipient, subject and body (from `xats-setup owner sign`). Pass it verbatim; a forged or re-aimed one is refused.'),
+        fields: fieldsInput.optional().describe(FIELDS_DESC)
       }).strict()
     },
     async (args: {
@@ -1065,6 +1067,7 @@ export function registerBusinessTools(
       need_reply?: boolean
       relay_owner?: boolean
       owner_envelope?: string
+      fields?: Record<string, unknown>
     }) => {
       const who = requireAgent()
       if (typeof who !== 'string') return toText(who)
@@ -1132,7 +1135,8 @@ export function registerBusinessTools(
         subject: z.string().optional(),
         body: z.string().min(1),
         auto_poke: z.boolean().optional(),
-        need_reply: z.boolean().optional()
+        need_reply: z.boolean().optional(),
+        fields: fieldsInput.optional().describe(FIELDS_DESC)
       }).strict()
     },
     async (args: {
@@ -1141,6 +1145,7 @@ export function registerBusinessTools(
       body: string
       auto_poke?: boolean
       need_reply?: boolean
+      fields?: Record<string, unknown>
     }) => {
       const who = requireAgent()
       if (typeof who !== 'string') return toText(who)
@@ -1250,13 +1255,15 @@ export function registerBusinessTools(
     }
   )
 
+  registerCoordinationTools(server, { db, sendSvc, requireAgent, run, toText })
+
   // get_delivery_status
   server.registerTool(
     'get_delivery_status',
     {
       title: 'Get delivery status',
       description: [
-        'Return wake-hint delivery status for a message sent by caller.',
+        'Return delivery and read status for a message sent by caller: reads lists each recipient whose own get_inbox returned it (with read_at), including recipients on peer devices once their daemon reports back; recipients adds each one\'s activity (busy/idle, last tool call).',
         'The statuses field describes legacy auto-poke delivery only; mailbox persistence is already complete.',
         'Opt-in local_delivery observations distinguish transport-written, host-queued, held, unknown, and other stages; these are not proof of model reading or task completion.',
         'Only the original sender can read a message delivery status.'

@@ -19,7 +19,10 @@ tool list alone makes the "which one am I?" question look harder than it is.
 | Carry the owner's words | `send_message` with `relay_owner` (unverified) or `owner_envelope` (signed, verified) | See SECURITY.md, "Owner messages". |
 | Send to many | `broadcast`, `broadcast_to_role` | Same team only. |
 | One order, a part per agent | `send_fanout` | A `shared` body plus a `part` for each recipient, on any device. Every address resolves before anything is sent. |
-| Check a send | `get_delivery_status` | Wake-status observations, not proof a model read it. |
+| Check a send | `get_delivery_status` | `reads`: who read it and when (the recipient's own `get_inbox`, also across peer devices); `recipients`: each one's activity. |
+| Typed fields | `fields` on `send_message` | `run_id`, `branch`, `commit`, `pr`, `issue`, `repo`, `url`, `task_id`, `task_state`; unknown keys are refused. Query with `find_messages` (your sent mail, and mail to you or your role). |
+| Track work | `create_task`, `update_task`, `list_tasks`, `get_task` | Owner, assignee, state (`open`, `working`, `blocked`, `done`), links, fields, history. Daemon state: survives your context compaction. A remote assignee sees a read-only copy (`owned_on`) kept current on its own device, and reports by sending the owner `fields: { task_id, task_state }`. |
+| Is it busy? | `list_agents` `activity`, send result `recipient_activity` | busy/idle and the last tool call, as the agent's runtime (Claude mod, agy hook, OpenCode plugin) or its peer last reported. |
 | Leave the bus | `unregister_self` | Mailbox retention is separate from presence. |
 
 ## Host-specific bindings

@@ -312,6 +312,19 @@ test('agy hook: XATS_AGY_NOTICE=user injects the same notice as a user message',
   assert.match(result.json.injectSteps[0].userMessage, /^xats: new mail from sender \(as user\)/)
 })
 
+test('agy hook: PreInvocation reports busy and Stop reports idle to the daemon', { timeout: 30000 }, async t => {
+  const d = await daemon(t)
+  const run = setup(t, d)
+  await run('SessionStart')
+  const row = async () => (await d.call('GET', '/api/agents?team=default')).data.agents.find(a => a.name === nameFor(CONV))
+  assert.equal((await row()).activity, null, 'no turn yet')
+  await run('PreInvocation', { invocationNum: 1 })
+  assert.equal((await row()).activity.state, 'busy')
+  assert.equal((await row()).activity.source, 'agy-hook')
+  await run('Stop')
+  assert.equal((await row()).activity.state, 'idle')
+})
+
 test('agy hook: a turn started by the terminal wake gets no second notice', { timeout: 30000 }, async t => {
   const d = await daemon(t)
   const run = setup(t, d)

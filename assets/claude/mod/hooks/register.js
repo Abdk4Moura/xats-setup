@@ -1291,6 +1291,147 @@ async function localTick($) {
   }
 }
 
+// Activity the daemon shows on list_agents, send results and delivery status:
+// busy from a turn's start until it completes, idle after, and the last tool
+// call. Main loop only; a subagent's tools are the session's work too, so they
+// count as tool calls but never flip the session idle.
+const ACTIVITY_TOOL_MIN_MS = 2000;
+let activityState = null;
+let activityToolPostedAt = 0;
+let activityPosts = 0;
+
+async function postActivity($, body) {
+  if (!agentId) return false;
+  try {
+    const base = await baseUrl($);
+    const res = await $.http.fetch(`${base}/api/activity`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ agent_id: agentId, source: "claude-mod", ...body }),
+    });
+    activityPosts += 1;
+    return Boolean(res && (res.ok || (res.status >= 200 && res.status < 300)));
+  } catch {
+    return false;
+  }
+}
+
+/** One decision for when a report goes out: on a state change, or a tool call
+ * at most every ACTIVITY_TOOL_MIN_MS. Returns the body it would post, or null. */
+function activityReport(state, tool, now) {
+  const body = {};
+  if (state && state !== activityState) body.state = state;
+  if (tool && (body.state || now - activityToolPostedAt >= ACTIVITY_TOOL_MIN_MS)) body.tool = tool;
+  if (!body.state && !body.tool) return null;
+  if (body.state) activityState = body.state;
+  if (body.tool) activityToolPostedAt = now;
+  return body;
+}
+
+function noteActivity($, state, tool) {
+  if (!agentId) return null;
+  const body = activityReport(state, tool, Date.now());
+  if (body) void postActivity($, body);
+  return body;
+}
+
+async function onToolActivity($, e, next) {
+  noteActivity($, e.agentId ? null : "busy", typeof e.tool === "string" ? e.tool : null);
+  return next(e);
+}
+
+async function onTurnStartActivity($, e, next) {
+  if (!e.agentId) {
+    turnRunning = true;
+    noteActivity($, "busy", null);
+  }
+  return next(e);
+}
+
+async function onTurnCompleteActivity($, e, next) {
+  const result = await next(e);
+  if (!e.agentId) {
+    turnRunning = false;
+    idleSince = Date.now();
+    noteActivity($, "idle", null);
+    // Look again once the grace has passed: whatever the session left unread
+    // while it was busy is handed to it then.
+    $.clock.after(IDLE_WAKE_GRACE_MS + 100, () => { void idleWake($); });
+  }
+  return result;
+}
+
+// ---- idle wake -------------------------------------------------------------
+//
+// The per-message paths (the plugin notice, local delivery, the native bridge)
+// each settle one message once and never blindly resubmit: an uncertain outcome
+// blocks its generation, a notice queued into a turn that a Stop hook then
+// paused is never seen, and either way the session goes idle with mail it never
+// read (build-1, 2026-12-16: 117 and 53 unread, sessions idle for hours). So
+// the one rule that decides waking is about the mailbox, not about messages: a
+// session that is idle while its mailbox cursor is behind gets one body-free
+// notice pointing at get_inbox. Reading the inbox is idempotent, so the notice
+// can never duplicate work; it is repeated only for newer mail, or after
+// IDLE_REWAKE_MS if the mail is still unread.
+const IDLE_WAKE_GRACE_MS = 30_000;
+const IDLE_UNREAD_GRACE_MS = 60_000;
+const IDLE_REWAKE_MS = 15 * 60_000;
+const IDLE_WAKE_CHECK_MS = 30_000;
+let turnRunning = false;
+let idleSince = Date.now();
+let idleWaking = false;
+let idleWakeTop = 0;
+let idleWakeAt = 0;
+let idleWakes = 0;
+let idleWakeLast = "";
+
+function idleWakeText(unread, more) {
+  const shown = unread.slice(0, 10);
+  const rest = unread.length - shown.length + (more ? 1 : 0);
+  return [
+    "<xats-inbox>",
+    `This session is idle with ${unread.length}${more ? "+" : ""} unread cross-agent message(s) that were not read while it was busy:`,
+    ...shown.map(summaryLine),
+    ...(rest > 0 ? [`- and ${rest}${more ? "+" : ""} more`] : []),
+    "",
+    "Call mcp__cross-agent-teams__get_inbox to read the full bodies and act on them.",
+    "</xats-inbox>",
+  ].join("\n");
+}
+
+/** Decide and, when due, submit the idle wake. Returns what it did, for tests and /xats-status. */
+async function idleWake($, now = Date.now()) {
+  if (!agentId || !agentName || turnRunning || idleWaking || submitting) return "skip";
+  if (now - idleSince < IDLE_WAKE_GRACE_MS) return "grace";
+  idleWaking = true;
+  try {
+    const base = await baseUrl($);
+    const cursor = await readMailboxCursor($, base);
+    if (cursor === null) return "no-cursor";
+    const data = await readJson($,
+      `${base}/api/inbox?team=${encodeURIComponent(team)}&name=${encodeURIComponent(agentName)}&since_event_id=${cursor}`);
+    const unread = (Array.isArray(data.messages) ? data.messages : []).filter((m) => m && m.from_agent_id !== agentId);
+    if (!unread.length) return "none";
+    // Fresh mail belongs to the per-message path; only mail that waited is ours.
+    const oldest = Date.parse(unread[0].sent_at);
+    if (Number.isFinite(oldest) && now - oldest < IDLE_UNREAD_GRACE_MS) return "fresh";
+    const top = Math.max(...unread.map((m) => Number(m.event_id) || 0));
+    if (top <= idleWakeTop && now - idleWakeAt < IDLE_REWAKE_MS) return "woken";
+    const stage = classifySubmitResult(await $.prompt.submit({ text: idleWakeText(unread, data.has_more === true) }));
+    idleWakeLast = `${new Date(now).toISOString()} ${unread.length} unread, ${stage}`;
+    if (stage === "busy") return "busy";
+    idleWakeTop = top;
+    idleWakeAt = now;
+    idleWakes += 1;
+    return stage;
+  } catch (error) {
+    idleWakeLast = `error: ${String(error && error.message ? error.message : error)}`;
+    return "error";
+  } finally {
+    idleWaking = false;
+  }
+}
+
 /** Band text: identity while idle, unread counts when there is mail. */
 function bandText() {
   if (!agentName) return null;
@@ -1311,6 +1452,7 @@ export function register(on, options) {
     $.clock.every(POLL_MS, () => {
       void poll($);
     });
+    $.clock.every(IDLE_WAKE_CHECK_MS, () => { void idleWake($); });
     $.clock.every(HEARTBEAT_MS, () => {
       if (!agentId) return;
       void baseUrl($).then((base) => readJson($, `${base}/api/heartbeat`, {
@@ -1354,6 +1496,12 @@ export function register(on, options) {
     return next(e);
   });
   on("tool.call", { tool: "ListAgents" }, listNativePeers).catch(($, e, next) => next(e));
+  // Activity is a hint for other agents; a host without one of these events
+  // must still load the mod for mail.
+  // The validator reads event names at the call site, so each is a literal.
+  try { on("tool.call", onToolActivity).catch(($, e, next) => next(e)); } catch { /* older host */ }
+  try { on("turn.start", onTurnStartActivity).catch(($, e, next) => next(e)); } catch { /* older host */ }
+  try { on("turn.complete", onTurnCompleteActivity).catch(($, e, next) => next(e)); } catch { /* older host */ }
   on("command.run", { command: ["list-agents", "peers"] }, listNativePeerCommand).catch(($, e, next) => next(e));
   on("session.receive", observeNativeReceive).catch(($, e, next) => next(e));
   on("session.send", routeNativeSend).catch(($, e, next) => {
@@ -1509,6 +1657,7 @@ export function register(on, options) {
       `  submit:   ${submitOk}/${submitAttempts} ok, ${submitFailures} consecutive failures`,
       `  retry:    ${nextSubmitAt ? `${Math.max(0, nextSubmitAt - Date.now())}ms` : "none"}`,
       `  submit error: ${lastSubmitError || "none"}`,
+      `  idle wake: ${turnRunning ? "turn running" : `idle ${Math.round((Date.now() - idleSince) / 1000)}s`} · ${idleWakes} wake(s)${idleWakeLast ? ` · last ${idleWakeLast}` : ""}`,
       `  other error:  ${lastError || "none"}`,
     ].join("\n"),
   })).catch(async ($, e, next) => ({
@@ -1522,6 +1671,17 @@ export function register(on, options) {
  */
 export const __internals = {
   poll,
+  activityReport,
+  onToolActivity,
+  onTurnStartActivity,
+  onTurnCompleteActivity,
+  idleWake,
+  setAgent(id, name) {
+    agentId = id;
+    if (name !== undefined) agentName = name;
+  },
+  idleState: () => ({ turnRunning, idleSince, idleWakeTop, idleWakeAt, idleWakes, idleWakeLast }),
+  activityPosts: () => activityPosts,
   classifySubmitResult,
   processLocalHint,
   flushNativeReceipts,
@@ -1559,6 +1719,16 @@ export const __internals = {
   },
   reset() {
     __nativeInternals.reset();
+    activityState = null;
+    activityToolPostedAt = 0;
+    activityPosts = 0;
+    turnRunning = false;
+    idleSince = Date.now();
+    idleWaking = false;
+    idleWakeTop = 0;
+    idleWakeAt = 0;
+    idleWakes = 0;
+    idleWakeLast = "";
     nativeReceipts = [];
     nativeFlushPromise = null;
     localWaiting = false;

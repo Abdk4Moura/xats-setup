@@ -79,6 +79,16 @@ export function mergeSplitIdentities(
       db.prepare(`UPDATE events SET actor_agent_id=? WHERE actor_agent_id=?`).run(original.agent_id, split.agent_id)
       db.prepare(`UPDATE OR IGNORE message_delivery_status SET agent_id=? WHERE agent_id=?`).run(original.agent_id, split.agent_id)
       db.prepare(`DELETE FROM message_delivery_status WHERE agent_id=?`).run(split.agent_id)
+      // Coordination state follows the mailbox: reads, tasks and their history.
+      // Activity is the split's last runtime report, not the survivor's: drop it.
+      if (hasTable(db, 'message_reads')) {
+        db.prepare(`UPDATE OR IGNORE message_reads SET agent_id=? WHERE agent_id=?`).run(original.agent_id, split.agent_id)
+        db.prepare(`DELETE FROM message_reads WHERE agent_id=?`).run(split.agent_id)
+        db.prepare(`DELETE FROM agent_activity WHERE agent_id=?`).run(split.agent_id)
+        db.prepare(`UPDATE xats_tasks SET owner_agent_id=? WHERE owner_agent_id=?`).run(original.agent_id, split.agent_id)
+        db.prepare(`UPDATE xats_tasks SET assignee_agent_id=? WHERE assignee_agent_id=?`).run(original.agent_id, split.agent_id)
+        db.prepare(`UPDATE xats_task_events SET actor_agent_id=? WHERE actor_agent_id=?`).run(original.agent_id, split.agent_id)
+      }
       // Unread mail of the split stays unread in the merged mailbox.
       if (firstUnread.e !== null && firstUnread.e - 1 < original.last_processed_event_id) {
         db.prepare(`UPDATE agents SET last_processed_event_id=? WHERE agent_id=?`).run(firstUnread.e - 1, original.agent_id)

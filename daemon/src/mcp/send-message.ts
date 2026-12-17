@@ -11,6 +11,9 @@ import { resolveAgentAddress, type AddressCandidate } from '../storage/agent-ref
 import { LocalDeliveryStore } from '../storage/local-delivery.js'
 import { localArrivalHub } from '../daemon/local-arrival.js'
 import { decideOwner, readOwnerChannel, setOwnerChannel, OWNER_ALIAS, type OwnerFields } from '../daemon/owner.js'
+import { parseFields, serializeFields, type MessageFields } from '../lib/message-fields.js'
+import { activityFor, deliveryWarning, recipientBacklog, type Backlog, type PublicActivity } from '../storage/coordination.js'
+import { applyTaskFieldsFromMessage } from './tasks.js'
 export type { AutoPokeFn, AutoPokeSkipReason } from './auto-poke-fanout.js'
 
 export type SendMessageDeps = FanoutDeps
@@ -30,6 +33,8 @@ export interface SendInput {
   owner_envelope?: string
   /** Answer this message: go to its reply_to (or its sender). Replaces to_*. */
   reply_to_message_id?: string
+  /** Typed structured fields (run_id, branch, commit, pr, task_id, ...). */
+  fields?: unknown
 }
 
 interface SuccessResult {
@@ -49,6 +54,15 @@ interface SuccessResult {
   /** Where the message went when it was addressed to @owner or as a reply. */
   routed_to?: string
   owner_channel_verified?: boolean
+  fields?: MessageFields
+  /** What the recipient's runtime last reported: busy or idle, and its last tool call. */
+  recipient_activity?: PublicActivity | null
+  /** What the recipient has not read yet, this message included. */
+  recipient_unread?: Backlog
+  /** Set when older mail to this recipient is still unread: how long, and what it is doing. */
+  delivery_warning?: string
+  /** Set when the message reported a task state the daemon applied. */
+  task_update?: { task_id: string; state: string }
 }
 
 export type SendResult =
@@ -57,6 +71,7 @@ export type SendResult =
   | { error: 'ambiguous_recipient' }
   | { error: 'missing_recipient' }
   | { error: 'invalid_to_agent_name' }
+  | { error: 'invalid_fields'; detail: string }
   | { error: 'ambiguous_address'; candidates: AddressCandidate[] }
   | { error: 'ref_not_found'; candidates: AddressCandidate[] }
   | { error: 'owner_signature_refused'; reason: string }
@@ -169,6 +184,14 @@ export class SendMessageService {
     return { input }
   }
 
+  /** Unread backlog and activity of a recipient, and the warning a sender should see. */
+  private recipientState(agentId: string): { recipient_activity: PublicActivity | null; recipient_unread: Backlog; delivery_warning?: string } {
+    const activity = activityFor(this.db, agentId)
+    const backlog = recipientBacklog(this.db, agentId)
+    const warning = deliveryWarning(backlog, activity)
+    return { recipient_activity: activity, recipient_unread: backlog, ...(warning ? { delivery_warning: warning } : {}) }
+  }
+
   /**
    * Who a send would reach, without sending. The single resolution rule for
    * send_message, send_message_by_id and send_fanout.
@@ -208,6 +231,9 @@ export class SendMessageService {
       ...((redirected as { owner_channel_verified?: boolean }).owner_channel_verified !== undefined
         ? { owner_channel_verified: (redirected as { owner_channel_verified: boolean }).owner_channel_verified } : {}),
     }
+    const parsedFields = parseFields(input.fields)
+    if ('error' in parsedFields) return parsedFields
+    const fields = parsedFields.ok
     const target = this.resolveRecipient(input)
     if ('error' in target) return target
     const { fromTeam, toTeam } = target
@@ -262,7 +288,15 @@ export class SendMessageService {
     }
 
     const localOwner = new LocalDeliveryStore(this.db).hasLiveLease(rcpt.agent_id)
-    const baseResult = this.insert({ fromTeam, toTeam, from: input.from, toAgentId: rcpt.agent_id, input, localOwner, owner: ownerFields })
+    const baseResult = this.insert({ fromTeam, toTeam, from: input.from, toAgentId: rcpt.agent_id, input, localOwner, owner: ownerFields, fields })
+    const taskUpdate = fields ? applyTaskFieldsFromMessage(this.db, {
+      messageId: baseResult.message_id, from: input.from, to: rcpt.agent_id, team: toTeam, fields,
+    }) : null
+    const coordination = {
+      ...(fields ? { fields } : {}),
+      ...this.recipientState(rcpt.agent_id),
+      ...(taskUpdate ? { task_update: taskUpdate } : {}),
+    }
     // A message carrying the owner's words says where the owner can be reached.
     if (ownerFields.relayed_for === 'owner' && ownerFields.reply_to) {
       setOwnerChannel(this.db, {
@@ -293,7 +327,7 @@ export class SendMessageService {
         delivered: new Set(),
         skipped: [{ agent_id: rcpt.agent_id, reason: 'queued_unreachable' }],
       })
-      return { ...baseResult, ...ownerResult, poked: false, retry_scheduled: false, queued_unreachable: true, unreachable_seconds: unreachableSeconds }
+      return { ...baseResult, ...ownerResult, ...coordination, poked: false, retry_scheduled: false, queued_unreachable: true, unreachable_seconds: unreachableSeconds }
     }
 
     const autoPokeEnabled = input.auto_poke !== false
@@ -305,7 +339,7 @@ export class SendMessageService {
         skipped: [],
         autoPokeDisabled: true,
       })
-      return { ...baseResult, ...ownerResult, poked: false, retry_scheduled: false }
+      return { ...baseResult, ...ownerResult, ...coordination, poked: false, retry_scheduled: false }
     }
 
     const envelope = await runFanoutWithRetry({
@@ -323,12 +357,13 @@ export class SendMessageService {
       event_id: baseResult.event_id,
       recipients: baseResult.recipients,
       ...ownerResult,
-      ...envelope
+      ...envelope,
+      ...coordination,
     }
   }
 
   private insert(args: {
-    fromTeam: string; toTeam: string; from: string; toAgentId: string; input: SendInput; localOwner: boolean; owner: OwnerFields
+    fromTeam: string; toTeam: string; from: string; toAgentId: string; input: SendInput; localOwner: boolean; owner: OwnerFields; fields: MessageFields | null
   }): { message_id: string; event_id: number; recipients: string[]; sent_at: string } {
     const tx = this.db.transaction(() => {
       const needReply = args.input.need_reply !== false ? 1 : 0
@@ -339,18 +374,19 @@ export class SendMessageService {
           recipients: [args.toAgentId],
           subject: args.input.subject ?? null,
           need_reply: needReply === 1,
+          ...(args.fields ? { fields: args.fields } : {}),
         }
       })
       const sent_at = new Date().toISOString()
       const id = randomUUID()
       this.db.prepare(
         `INSERT INTO messages (id, event_id, from_team, to_team, from_agent_id, to_agent_id, to_role, subject, body, need_reply, sent_at,
-                               reply_to, relayed_for, owner_envelope, owner_status, owner_reason)
-         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`
+                               reply_to, relayed_for, owner_envelope, owner_status, owner_reason, fields)
+         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`
       ).run(id, event_id, args.fromTeam, args.toTeam, args.from,
         args.toAgentId,
         null, args.input.subject ?? null, args.input.body, needReply, sent_at,
-        args.owner.reply_to, args.owner.relayed_for, args.owner.owner_envelope, args.owner.owner_status, args.owner.owner_reason)
+        args.owner.reply_to, args.owner.relayed_for, args.owner.owner_envelope, args.owner.owner_status, args.owner.owner_reason, serializeFields(args.fields))
       // Exactly one owner: a live local lease owns delivery for this generation,
       // whether or not auto-poke (a tmux wake) is enabled. Without a lease the
       // polling path owns it and no outbox row exists, so both can never act.
