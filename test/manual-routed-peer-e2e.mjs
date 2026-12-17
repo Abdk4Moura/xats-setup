@@ -8,6 +8,7 @@ import { spawn, execFileSync } from 'node:child_process';
 import { once } from 'node:events';
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
+import { guardNamespaces } from './helpers/netns-teardown.mjs';
 
 if (process.platform !== 'linux' || typeof process.getuid !== 'function' || process.getuid() !== 0) {
   throw new Error('routed_namespace_e2e_requires_linux_root');
@@ -33,7 +34,6 @@ const gwB = `10.246.${octet}.1`;
 const daemonPort = 9237;
 const daemonChildren = [];
 const cliChildren = [];
-const namespaceNames = [];
 let workerA;
 let workerB;
 const base = fs.mkdtempSync(path.join(os.tmpdir(), 'xats-routed-peer-e2e-'));
@@ -180,7 +180,6 @@ function pendingId(output) {
 async function configureNetwork() {
   for (const namespace of [nsA, nsB, nsRouter]) {
     ip(['netns', 'add', namespace]);
-    namespaceNames.push(namespace);
     ip(['-n', namespace, 'link', 'set', 'lo', 'up']);
   }
   ip(['link', 'add', vA, 'type', 'veth', 'peer', 'name', rA]);
@@ -211,6 +210,10 @@ async function configureNetwork() {
   return { routeAtoB, routeBtoA };
 }
 
+// Before anything exists: whatever ends this process (a signal, SIGKILL, a
+// crash), its namespaces, their processes and the scratch directory go too.
+const teardown = guardNamespaces({ namespaces: [nsA, nsB, nsRouter], links: [vA, rA, vB, rB], dir: base });
+
 let networkRoutes;
 try {
   networkRoutes = await configureNetwork();
@@ -229,6 +232,11 @@ try {
   assert.ok(readyA.endpoints.every((url) => !/127\.0\.0\.1|\[::1\]/.test(url)), `left peer exposes no loopback endpoint: ${readyA.endpoints}`);
   assert.ok(readyB.endpoints.every((url) => !/127\.0\.0\.1|\[::1\]/.test(url)), `right peer exposes no loopback endpoint: ${readyB.endpoints}`);
   const routerBefore = { [rA]: linkBytes(nsRouter, rA), [rB]: linkBytes(nsRouter, rB) };
+  // For the teardown test: everything is up; say what exists, then go on.
+  if (process.env.XATS_ROUTED_E2E_READY_FILE) {
+    const pids = [nsA, nsB, nsRouter].flatMap((namespace) => ip(['netns', 'pids', namespace]).split(/\s+/).filter(Boolean).map(Number));
+    fs.writeFileSync(process.env.XATS_ROUTED_E2E_READY_FILE, JSON.stringify({ namespaces: [nsA, nsB, nsRouter], links: [vA, vB], pids, base }));
+  }
 
   await workerA.request('api', { method: 'POST', path: '/api/register', body: { name: 'alice', team: 'default', role: 'worker', agent_type: 'custom' } });
   await workerB.request('api', { method: 'POST', path: '/api/register', body: { name: 'bob', team: 'default', role: 'worker', agent_type: 'custom' } });
@@ -286,11 +294,6 @@ try {
   await workerB?.stop().catch(() => {});
   for (const child of cliChildren) await stopChild(child);
   for (const child of daemonChildren) await stopChild(child);
-  for (const namespace of namespaceNames.reverse()) {
-    try { ip(['netns', 'del', namespace]); } catch { /* best effort */ }
-  }
-  for (const interfaceName of [vA, rA, vB, rB]) {
-    try { ip(['link', 'del', interfaceName]); } catch { /* already removed with namespace */ }
-  }
-  fs.rmSync(base, { recursive: true, force: true });
+  // Anything a graceful stop missed, then the namespaces, links and scratch dir.
+  teardown.cleanup();
 }

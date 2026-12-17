@@ -5,6 +5,12 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
+const NAMESPACE_TESTS = new Set([
+  'routed invite E2E: isolated peer subnets pair and federate through a router namespace',
+  'routed E2E teardown: a run interrupted by SIGKILL leaves no namespace, process, link or scratch dir',
+  'routed E2E teardown: a run interrupted by SIGTERM leaves no namespace, process, link or scratch dir',
+]);
+
 export const criticalTests = [
   'same preferred name from two sessions stays two distinct identities',
   'every REST endpoint the adapters rely on exists and answers',
@@ -33,7 +39,8 @@ export function assertCoverage(log, { files, platform = process.platform }) {
     const match = line.match(/^\s*ok \d+ - (.*?)\s+# SKIP(?:\s|$)/);
     if (!match) continue;
     const name = match[1];
-    const namespace = name === 'routed invite E2E: isolated peer subnets pair and federate through a router namespace';
+    // Tests that create network namespaces need root (CI runners are not).
+    const namespace = NAMESPACE_TESTS.has(name);
     const platformOnly = platform !== 'linux' && name === 'custom supervisor rejection happens before daemon or earlier agent files change';
     assert.ok(namespace || platformOnly, `Unexpected skipped test: ${name}`);
     skips.push(name);

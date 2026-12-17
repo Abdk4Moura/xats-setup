@@ -25,6 +25,8 @@ test('only explicit platform and namespace capability skips are allowed', () => 
   const osOnly = 'custom supervisor rejection happens before daemon or earlier agent files change';
   const namespace = 'routed invite E2E: isolated peer subnets pair and federate through a router namespace';
   assert.deepEqual(assertCoverage(valid + `ok 99 - ${namespace} # SKIP capability absent\n`, { files }).skips, [namespace]);
+  const teardown = 'routed E2E teardown: a run interrupted by SIGKILL leaves no namespace, process, link or scratch dir';
+  assert.deepEqual(assertCoverage(valid + `ok 99 - ${teardown} # SKIP requires Linux root with network namespace capability\n`, { files }).skips, [teardown]);
   assert.deepEqual(assertCoverage(valid + `ok 99 - ${osOnly} # SKIP Linux only\n`, { files, platform: 'win32' }).skips, [osOnly]);
   assert.throws(() => assertCoverage(valid + `ok 99 - ${osOnly} # SKIP Linux only\n`, { files, platform: 'linux' }), /Unexpected skipped/);
   // The overlay mesh and overlay label tests run on every OS (CI gives macOS
