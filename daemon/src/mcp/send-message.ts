@@ -12,7 +12,7 @@ import { LocalDeliveryStore } from '../storage/local-delivery.js'
 import { localArrivalHub } from '../daemon/local-arrival.js'
 import { decideOwner, readOwnerChannel, setOwnerChannel, OWNER_ALIAS, type OwnerFields } from '../daemon/owner.js'
 import { parseFields, serializeFields, type MessageFields } from '../lib/message-fields.js'
-import { activityFor, type PublicActivity } from '../storage/coordination.js'
+import { activityFor, deliveryWarning, recipientBacklog, type Backlog, type PublicActivity } from '../storage/coordination.js'
 import { applyTaskFieldsFromMessage } from './tasks.js'
 export type { AutoPokeFn, AutoPokeSkipReason } from './auto-poke-fanout.js'
 
@@ -57,6 +57,10 @@ interface SuccessResult {
   fields?: MessageFields
   /** What the recipient's runtime last reported: busy or idle, and its last tool call. */
   recipient_activity?: PublicActivity | null
+  /** What the recipient has not read yet, this message included. */
+  recipient_unread?: Backlog
+  /** Set when older mail to this recipient is still unread: how long, and what it is doing. */
+  delivery_warning?: string
   /** Set when the message reported a task state the daemon applied. */
   task_update?: { task_id: string; state: string }
 }
@@ -180,6 +184,14 @@ export class SendMessageService {
     return { input }
   }
 
+  /** Unread backlog and activity of a recipient, and the warning a sender should see. */
+  private recipientState(agentId: string): { recipient_activity: PublicActivity | null; recipient_unread: Backlog; delivery_warning?: string } {
+    const activity = activityFor(this.db, agentId)
+    const backlog = recipientBacklog(this.db, agentId)
+    const warning = deliveryWarning(backlog, activity)
+    return { recipient_activity: activity, recipient_unread: backlog, ...(warning ? { delivery_warning: warning } : {}) }
+  }
+
   /**
    * Who a send would reach, without sending. The single resolution rule for
    * send_message, send_message_by_id and send_fanout.
@@ -282,7 +294,7 @@ export class SendMessageService {
     }) : null
     const coordination = {
       ...(fields ? { fields } : {}),
-      recipient_activity: activityFor(this.db, rcpt.agent_id),
+      ...this.recipientState(rcpt.agent_id),
       ...(taskUpdate ? { task_update: taskUpdate } : {}),
     }
     // A message carrying the owner's words says where the owner can be reached.

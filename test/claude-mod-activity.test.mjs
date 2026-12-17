@@ -7,6 +7,7 @@ import { __internals, register } from '../assets/claude/mod/hooks/register.js'
 function fake() {
   const posts = []
   const $ = {
+    clock: { after: () => {}, every: () => {} },
     env: { get: async (name) => name === 'XATS_BASE' ? 'http://127.0.0.1:9100' : undefined },
     http: {
       fetch: async (url, init) => {

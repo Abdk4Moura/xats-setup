@@ -126,3 +126,57 @@ export function activityMap(db: Database.Database): Map<string, PublicActivity> 
   const rows = db.prepare('SELECT * FROM agent_activity').all() as ActivityRow[]
   return new Map(rows.map(row => [row.agent_id, toPublicActivity(row, now)!]))
 }
+
+export interface Backlog {
+  /** Messages addressed to the agent that it has not read. */
+  unread: number
+  oldest_unread_at: string | null
+  oldest_unread_min: number | null
+}
+
+/**
+ * What an agent has not read. A local agent's reads are its own mailbox
+ * cursor; a peer-mirrored agent has no cursor here (the bridge inspects it
+ * read-only), so its reads are the receipts its peer reported.
+ */
+export function recipientBacklog(db: Database.Database, agentId: string, now = Date.now()): Backlog {
+  const agent = db.prepare('SELECT role, last_processed_event_id FROM agents WHERE agent_id=?').get(agentId) as
+    { role: string; last_processed_event_id: number } | undefined
+  if (!agent) return { unread: 0, oldest_unread_at: null, oldest_unread_min: null }
+  const row = (agent.role === '__peer_shadow__'
+    ? db.prepare(`SELECT COUNT(*) n, MIN(sent_at) oldest FROM messages m
+        WHERE m.to_agent_id = ? AND NOT EXISTS (SELECT 1 FROM message_reads r WHERE r.message_id = m.id AND r.agent_id = m.to_agent_id)`).get(agentId)
+    : db.prepare(`SELECT COUNT(*) n, MIN(sent_at) oldest FROM messages WHERE to_agent_id = ? AND event_id > ? AND from_agent_id <> to_agent_id`)
+      .get(agentId, agent.last_processed_event_id)) as { n: number; oldest: string | null }
+  const oldestMs = row.oldest ? Date.parse(row.oldest) : NaN
+  return {
+    unread: row.n,
+    oldest_unread_at: row.oldest,
+    oldest_unread_min: Number.isFinite(oldestMs) ? Math.max(0, Math.floor((now - oldestMs) / 60_000)) : null,
+  }
+}
+
+/** Mail older than this, still unread, is worth telling a sender about. */
+export const STALE_UNREAD_MIN = 2
+
+/**
+ * The one sentence a sender sees when its mail is not being read: how long
+ * the oldest message has waited, and what the recipient is doing. A wake
+ * outcome such as no_pane says nothing about this; the backlog does.
+ */
+export function deliveryWarning(backlog: Backlog, activity: PublicActivity | null, now = Date.now()): string | null {
+  if (!backlog.unread || backlog.oldest_unread_min === null || backlog.oldest_unread_min < STALE_UNREAD_MIN) return null
+  const sinceMin = (iso: string | null) => {
+    const ms = iso ? Date.parse(iso) : NaN
+    return Number.isFinite(ms) ? Math.max(0, Math.floor((now - ms) / 60_000)) : null
+  }
+  let doing = 'recipient activity unknown (its runtime reports none)'
+  if (activity?.state === 'idle') {
+    const idle = sinceMin(activity.state_at)
+    doing = `recipient idle${idle !== null ? ` for ${idle} min` : ''}`
+  } else if (activity?.state === 'busy') {
+    const tool = activity.last_tool ? `, last tool ${activity.last_tool} ${sinceMin(activity.last_tool_at) ?? '?'} min ago` : ''
+    doing = `recipient busy${tool}`
+  }
+  return `unread for ${backlog.oldest_unread_min} min (${backlog.unread} message${backlog.unread === 1 ? '' : 's'} not read), ${doing}`
+}
