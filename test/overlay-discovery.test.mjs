@@ -285,3 +285,28 @@ test('isDialablePeer is a preference hint, not a filter', () => {
   // A peer with no address is still not a candidate, regardless of l3 state.
   assert.equal(overlayCandidates({ peers: [{ name: 'x', host: '' }], port: 9110 }).length, 0);
 });
+
+test('a watched overlay is scanned on its change signal, once per signal', async () => {
+  let signal = null;
+  let closed = false;
+  let intervalMs = null;
+  let reads = 0;
+  const handle = attachXatsOverlay({
+    provider: 'tunlion',
+    port: 9110,
+    runCommand: async () => { reads += 1; return JSON.stringify(TUNLION); },
+    resolve: async () => ({ address: 'fdf1:1af7::1', family: 6 }),
+    onCandidate: () => {},
+    autoScan: false,
+    intervalMs: 300_000,
+    watch: (onChange) => { signal = onChange; return { close() { closed = true; } }; },
+    setIntervalFn: (_fn, ms) => { intervalMs = ms; return { unref() {} }; },
+    clearIntervalFn: () => {},
+  });
+  assert.equal(intervalMs, 300_000);
+  assert.equal(typeof signal, 'function', 'the change signal is listened to');
+  await signal();
+  assert.equal(reads, 1, 'a signal scans');
+  handle.stop();
+  assert.equal(closed, true, 'stop closes the watch');
+});

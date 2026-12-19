@@ -36,7 +36,9 @@ import {
   overlayAddressFromKey,
   parseTunlionMembers,
   parseTunlionSelf,
+  tunlionConfigDir,
   tunlionSignedName,
+  watchTunlionMembership,
 } from '../lib/tunlion.mjs';
 import { TailscaleMembership, parseTailscaleMembers } from '../lib/tailscale.mjs';
 import { defaultPeerConfig, normalizePeerConfig } from '../lib/peer-config.mjs';
@@ -106,18 +108,38 @@ test('a user whose own tunlion has no identity reads the mesh daemon through sud
   // The sudo route needs a root-owned, non-writable binary; use one every Unix has.
   const rootBin = ['/usr/bin/env', '/bin/sh'].find((file) => { try { const s = fs.statSync(file); return s.uid === 0 && (s.mode & 0o022) === 0; } catch { return false; } });
   if (!rootBin) return;
-  const client = new TunlionClient({ env: { PATH: '' }, exec, binary: rootBin });
+  const client = new TunlionClient({ env: { PATH: '' }, exec, binary: rootBin, uid: 1000, exists: () => false });
   const payload = await client.devices();
   assert.equal(payload.data.devices.length, 5);
   assert.deepEqual(calls, [`${rootBin} devices --json`, `sudo -n -- ${rootBin} devices --json`]);
   await client.devices();
-  assert.equal(calls.at(-1), `sudo -n -- ${rootBin} devices --json`, 'the working route is tried first next time');
+  assert.deepEqual(calls.slice(2), [`${rootBin} devices --json`, `sudo -n -- ${rootBin} devices --json`], 'the same order every time: no route sticks');
   // A binary this user could replace never runs under sudo.
   const userBin = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'xats-ub-')), 'tunlion');
   fs.writeFileSync(userBin, '#!/bin/sh\n', { mode: 0o755 });
-  const unsafe = new TunlionClient({ env: { PATH: '' }, exec, binary: userBin });
+  const unsafe = new TunlionClient({ env: { PATH: '' }, exec, binary: userBin, uid: 1000, exists: () => false });
   if (process.getuid?.() !== 0) assert.ok(!unsafe.routes().some((route) => route.prefix.includes(userBin)));
   assert.equal(new TunlionClient({ env: { XATS_TUNLION: 'off' }, binary: '/x/tunlion' }).available(), false);
+});
+
+test('a peer running as root never reads tunlion through sudo, even after a direct read fails', async () => {
+  // dovm, 2026-12-19: the root peer service ran `sudo -n -- tunlion devices
+  // --json` every 15 s. sudo from root reaches nothing the direct call does not;
+  // one slow direct answer had made the sudo route the remembered one.
+  const calls = [];
+  let fail = true;
+  const exec = async (binary, args) => {
+    calls.push([binary, ...args].join(' '));
+    if (binary !== 'sudo' && fail) { fail = false; throw new Error('timeout'); }
+    return JSON.stringify(DEVICES);
+  };
+  const rootBin = ['/usr/bin/env', '/bin/sh'].find((file) => { try { const s = fs.statSync(file); return s.uid === 0 && (s.mode & 0o022) === 0; } catch { return false; } });
+  if (!rootBin) return;
+  const client = new TunlionClient({ env: { PATH: '' }, exec, binary: rootBin, uid: 0, exists: () => false });
+  assert.deepEqual(client.routes().map((route) => route.name), ['direct']);
+  await assert.rejects(client.devices(), /timeout/);
+  await client.devices();
+  assert.deepEqual(calls, [`${rootBin} devices --json`, `${rootBin} devices --json`]);
 });
 
 test('a stale membership answer trusts nobody', async () => {
@@ -128,6 +150,83 @@ test('a stale membership answer trusts nobody', async () => {
   now += 101;
   assert.equal(membership.memberById(KEY_BUILD1), null);
   assert.deepEqual(membership.members(), []);
+});
+
+test('tunlion config dir follows tunlion own rule on every platform', () => {
+  const home = '/home/u';
+  assert.equal(tunlionConfigDir({ env: { TUNLION_CONFIG_DIR: '/srv/t' }, platform: 'linux', home }), '/srv/t');
+  assert.equal(tunlionConfigDir({ env: { XDG_CONFIG_HOME: '/x/cfg' }, platform: 'linux', home }), '/x/cfg/tunlion');
+  assert.equal(tunlionConfigDir({ env: { XDG_CONFIG_HOME: 'relative' }, platform: 'linux', home }), '/home/u/.config/tunlion', 'a relative XDG_CONFIG_HOME is ignored');
+  assert.equal(tunlionConfigDir({ env: {}, platform: 'linux', home }), '/home/u/.config/tunlion');
+  assert.equal(tunlionConfigDir({ env: {}, platform: 'darwin', home: '/Users/u' }), '/Users/u/Library/Application Support/tunlion');
+  assert.equal(tunlionConfigDir({ env: { APPDATA: 'C:\\Users\\u\\AppData\\Roaming' }, platform: 'win32', home: 'C:\\Users\\u' }), 'C:\\Users\\u\\AppData\\Roaming\\tunlion\\config');
+});
+
+test('tunlion is read over its read socket when one answers: no process, no sudo', async () => {
+  const sockets = [];
+  const execs = [];
+  const client = new TunlionClient({
+    env: { PATH: '' }, binary: '/usr/bin/env', uid: 1000, platform: 'linux', home: '/home/u',
+    exists: (file) => file === '/home/u/.config/tunlion/read.sock',
+    readSocket: async (socket, verb) => { sockets.push(`${socket} ${verb}`); return verb === 'devices' ? DEVICES : { ok: true, overlayV6: 'fdf1::9', l3: { mode: 'kernel' } }; },
+    exec: async (binary, args) => { execs.push([binary, ...args].join(' ')); throw new Error('not reached'); },
+  });
+  assert.equal((await client.devices()).data.devices.length, 5);
+  await client.self();
+  assert.deepEqual(sockets, ['/home/u/.config/tunlion/read.sock devices', '/home/u/.config/tunlion/read.sock addr']);
+  assert.deepEqual(execs, []);
+});
+
+test('membership changes are signalled by the access store and the key revocations only', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'xats-tunlion-watch-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  fs.mkdirSync(path.join(dir, 'access'));
+  fs.writeFileSync(path.join(dir, 'access', 'objects.log'), 'a');
+  let signals = 0;
+  const watcher = watchTunlionMembership(dir, () => { signals += 1; });
+  t.after(() => watcher?.close());
+  assert.ok(watcher);
+  const settle = async () => { await delay(150); const n = signals; signals = 0; return n; };
+  await settle();
+  // tunlion rewrites these every few seconds; they never decide membership.
+  fs.writeFileSync(path.join(dir, 'devices.json'), '{}');
+  fs.writeFileSync(path.join(dir, 'access', 'local.json'), '{}');
+  assert.equal(await settle(), 0, 'devices.json and local.json are not signals');
+  fs.appendFileSync(path.join(dir, 'access', 'objects.log'), 'b');
+  assert.ok(await settle() > 0, 'an appended access object');
+  fs.writeFileSync(path.join(dir, 'access', 'objects.log.tmp'), 'c');
+  fs.renameSync(path.join(dir, 'access', 'objects.log.tmp'), path.join(dir, 'access', 'objects.log'));
+  assert.ok(await settle() > 0, 'a compacted (replaced) access store');
+  fs.writeFileSync(path.join(dir, 'revoked-keys.json'), '[]');
+  assert.ok(await settle() > 0, 'a key revocation');
+  assert.equal(watchTunlionMembership(path.join(dir, 'missing'), () => {}), null, 'nothing to watch: no signal, the slow read stands');
+});
+
+test('a membership answer holds until a change signal or a member end time, and is re-read by then', () => {
+  let now = 1_000_000;
+  const membership = new TunlionMembership({ client: { devices() {}, self() {} }, now: () => now, watch: () => null });
+  assert.equal(membership.refreshMs, 5 * 60_000, 'tunlion is re-read at most every 5 minutes without a signal');
+  const members = parseTunlionMembers(DEVICES).members;
+  members[0].endsAt = now + 60_000;
+  members[1].endsAt = now - 1;
+  membership.set({ members, self: { address: '127.0.0.9' } });
+  assert.equal(membership.memberById(KEY_PIXEL), null, 'a member whose end time passed is no member');
+  assert.ok(membership.memberById(KEY_BUILD1));
+  assert.equal(membership.nextRefreshAt(), now + 60_000, 'read again when the first member ends');
+  now += 60_000;
+  assert.equal(membership.memberById(KEY_BUILD1), null, 'past that end time the answer trusts nobody');
+  members[0].endsAt = null;
+  membership.set({ members, self: { address: '127.0.0.9' } });
+  assert.equal(membership.nextRefreshAt(), now + 5 * 60_000);
+  now += 4 * 60_000;
+  assert.ok(membership.memberById(KEY_BUILD1), 'no signal, no end: the answer holds between reads');
+  membership.invalidate();
+  assert.equal(membership.memberById(KEY_BUILD1), null, 'a change signal makes it trust nobody until it is read again');
+  // tunlion rows carry the end time: the certificate's, or the access's if sooner.
+  const timed = structuredClone(DEVICES);
+  timed.data.devices[0].certExpires = 2_000_000_000;
+  timed.data.devices[0].accessUntil = 1_900_000_000;
+  assert.equal(parseTunlionMembers(timed).members[0].endsAt, 1_900_000_000_000);
 });
 
 test('a mesh name is dialled only when it resolves to the member own overlay address', async () => {
@@ -219,7 +318,8 @@ test('every loopback address the mesh tests use is in the shared alias list', ()
 // The provider interface, with nothing behind it but a table.
 class FakeMembership extends OverlayMembership {
   constructor(self) {
-    super({ name: 'fake' });
+    // Tests drive reads through rounds(); no read is due on its own.
+    super({ name: 'fake', refreshMs: 600_000 });
     this.answer = { members: [], self };
     this.down = false;
   }
@@ -325,7 +425,7 @@ async function mesh(t, { provider = (self) => new FakeMembership(self), fallback
       federationSyncIntervalMs: 600_000,
       trustMode: 'overlay-members',
       membershipProvider: membership,
-      membershipRefreshMs: 600_000,
+      memberRoundMs: 600_000,
       memberDialPorts: [port],
       fallback: typeof fallback === 'function' ? fallback(name) : fallback,
     });
@@ -379,6 +479,28 @@ test('owner devices federate with no pairing, addressed by their tunlion names',
     return (await ok(alpha.daemon.port, 'GET', '/api/inbox?team=default&name=alice&since_event_id=0')).messages.find((m) => m.body === 'hello alpha' && m.from_device === 'beta');
   });
 
+});
+
+test('a membership change signal is read at once; nothing else reads it before the interval', { timeout: 120_000, skip: !LOOPBACK_ALIASES && 'needs 127.0.0.0/8 aliases' }, async (t) => {
+  if (!fs.existsSync(daemonEntry)) return t.skip(`bundled daemon missing: ${daemonEntry}`);
+  let signal = null;
+  class SignalledMembership extends FakeMembership {
+    constructor(self) { super(self); this.reads = 0; }
+    async fetch() { this.reads += 1; return super.fetch(); }
+    watch(onChange) { if (this.name === 'fake' && this.answer.self.label === 'alpha') signal = onChange; return { close() {} }; }
+  }
+  const { devices, keys, addr } = await mesh(t, { provider: (self) => new SignalledMembership(self) });
+  const { alpha, beta } = devices;
+  await rounds(alpha.runtime, beta.runtime);
+  assert.equal(alpha.runtime.trustStore.list().length, 1, 'beta bound');
+  assert.ok(alpha.membership.nextRefreshAt() - Date.now() > 60_000, 'no read is due for minutes');
+  assert.equal(typeof signal, 'function', 'the runtime listens for the overlay change signal');
+  const reads = alpha.membership.reads;
+  alpha.membership.answer.members = [member(keys.alpha, 'alpha', addr.alpha)];
+  signal();
+  assert.equal(alpha.membership.fresh(), false, 'the signal makes the answer trust nobody at once');
+  await waitFor(async () => alpha.runtime.trustStore.list().length === 0);
+  assert.equal(alpha.membership.reads, reads + 1, 'one read per signal');
 });
 
 test('a device that is not a member is refused, however it introduces itself', { timeout: 120_000, skip: !LOOPBACK_ALIASES && 'needs 127.0.0.0/8 aliases' }, async (t) => {

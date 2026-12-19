@@ -75,9 +75,18 @@ Binding: the bridge dials a member's overlay address and reads its signed
 Every later request must be signed by that key and come from that member's
 overlay address. The listener binds the overlay address only.
 
-Revocation: membership is re-read every 15 seconds. A device the overlay no
-longer lists loses its binding at the next read and its agents are removed.
-While the overlay is not answering (its last answer is older than 90 seconds),
+Revocation: membership is re-read when the overlay signals a change, and
+otherwise on a fixed interval. tunlion signals a change through the two files
+that decide membership, its access store (`access/objects.log`) and its key
+revocations (`revoked-keys.json`): on a change the last answer trusts nobody
+until membership is read again (over tunlion's read socket), and a device it no
+longer lists loses its binding and its agents are removed. A member's
+certificate or access end time also ends its trust at that moment, with no
+signal, and membership is read again then. Without a signal (tunlion running
+as another account, or the watch failing) tunlion is re-read every 5 minutes,
+which bounds revocation; tailscale, which has no signal, every 15 seconds.
+While the overlay is not answering (its last answer is older than twice that
+interval),
 members already bound under its last fresh answer stay bound for at most 24
 hours after that answer (`STALE_BINDING_MAX_MS` in `lib/overlay-trust.mjs`),
 and nobody new is bound; `peer status` says "overlay stale since <time>". After
